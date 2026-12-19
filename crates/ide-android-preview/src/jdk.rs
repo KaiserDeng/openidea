@@ -15,6 +15,15 @@ pub const MIN_PREVIEW_JAVA: u32 = 21;
 pub const PREVIEW_JVM_ARGS: &[&str] = &[
     "-Dfile.encoding=UTF-8",
     "-Dstdout.encoding=UTF-8",
+    // The resident worker keeps layoutlib, the Compose runtime and merged resources in memory;
+    // cap the heap and metaspace so one project cannot hold several gigabytes, and let G1 return
+    // idle memory to the OS instead of keeping the committed heap high between sessions.
+    "-Xms64m",
+    "-Xmx768m",
+    "-XX:MaxMetaspaceSize=256m",
+    "-XX:+UseG1GC",
+    "-XX:G1PeriodicGCInterval=10000",
+    "-XX:-G1PeriodicGCInvokesConcurrent",
     "--enable-native-access=ALL-UNNAMED",
     "--add-opens=java.base/java.lang=ALL-UNNAMED",
     "--add-opens=java.base/java.lang.reflect=ALL-UNNAMED",

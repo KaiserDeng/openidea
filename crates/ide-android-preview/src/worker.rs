@@ -85,6 +85,29 @@ pub struct PreviewDiagnostic {
     pub message: String,
 }
 
+/// Compose UI tooling `ViewInfo` bounding box and source location for static preview inspection.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct PreviewViewInfo {
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub file_name: String,
+    #[serde(default)]
+    pub line_number: u32,
+    #[serde(default)]
+    pub package_hash: i32,
+    /// Resolved workspace file path (populated by the host before returning to the UI).
+    #[serde(default)]
+    pub file_path: Option<String>,
+    pub left: i32,
+    pub top: i32,
+    pub right: i32,
+    pub bottom: i32,
+    #[serde(default)]
+    pub depth: u32,
+}
+
 /// Result returned by a single worker render call.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WorkerRenderResult {
@@ -92,9 +115,46 @@ pub struct WorkerRenderResult {
     pub width: u32,
     pub height: u32,
     pub diagnostics: Vec<PreviewDiagnostic>,
+    pub view_infos: Vec<PreviewViewInfo>,
     pub filtered_stub_count: u32,
     pub rss_mb: u64,
 }
+
+/// A Compose animation tracked by `PreviewAnimationClock` inside the resident worker.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct TrackedAnimation {
+    pub id: String,
+    pub label: String,
+    #[serde(rename = "type")]
+    pub kind: String,
+    #[serde(default)]
+    pub states: Vec<String>,
+}
+
+/// Snapshot of a running interactive / animation preview session.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct InteractiveSessionInfo {
+    pub frame_url: Option<String>,
+    pub stream_url: Option<String>,
+    pub has_clock: bool,
+    pub max_duration_ms: u64,
+    pub frames_rendered: u64,
+    pub idle_entered: bool,
+    pub animations: Vec<TrackedAnimation>,
+    pub frame_seq: Option<u64>,
+    pub rss_mb: u64,
+}
+
+/// Asynchronous animation lifecycle event emitted on the worker's stdout.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WorkerAnimationEvent {
+    Subscribed { animation: TrackedAnimation, max_duration_ms: u64 },
+    Unsubscribed { animation_id: String },
+}
+
+pub type AnimationEventHandler = Arc<dyn Fn(WorkerAnimationEvent) + Send + Sync>;
 
 /// Launch and `configure` specification for the resident preview JVM.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -116,6 +176,7 @@ pub struct WorkerLaunchSpec {
 struct SpawnKey {
     java: PathBuf,
     helper_jar: PathBuf,
+    helper_jar_mtime: Option<std::time::SystemTime>,
     engine_dir: PathBuf,
 }
 
@@ -219,6 +280,7 @@ pub struct PreviewWorker {
     active_pid: AtomicU32,
     timeout: Duration,
     temp_seq: AtomicU64,
+    event_handler: Arc<Mutex<Option<AnimationEventHandler>>>,
 }
 
 impl Default for PreviewWorker {
@@ -247,10 +309,44 @@ struct RawWorkerResponse {
     filtered_stub_count: u32,
     #[serde(default)]
     diagnostics: Vec<PreviewDiagnostic>,
+    #[serde(default, rename = "viewInfos")]
+    view_infos: Vec<PreviewViewInfo>,
     #[serde(default)]
     previews: Vec<ComposePreviewItem>,
+    #[serde(default, rename = "frameUrl")]
+    frame_url: Option<String>,
+    #[serde(default, rename = "streamUrl")]
+    stream_url: Option<String>,
+    #[serde(default, rename = "hasClock")]
+    has_clock: bool,
+    #[serde(default, rename = "maxDurationMs")]
+    max_duration_ms: u64,
+    #[serde(default, rename = "framesRendered")]
+    frames_rendered: u64,
+    #[serde(default, rename = "idleEntered")]
+    idle_entered: bool,
+    #[serde(default)]
+    animations: Vec<TrackedAnimation>,
+    #[serde(default, rename = "frameSeq")]
+    frame_seq: Option<u64>,
     #[serde(default, rename = "rssMb")]
     rss_mb: u64,
+}
+
+impl RawWorkerResponse {
+    fn into_session_info(self) -> InteractiveSessionInfo {
+        InteractiveSessionInfo {
+            frame_url: self.frame_url,
+            stream_url: self.stream_url,
+            has_clock: self.has_clock,
+            max_duration_ms: self.max_duration_ms,
+            frames_rendered: self.frames_rendered,
+            idle_entered: self.idle_entered,
+            animations: self.animations,
+            frame_seq: self.frame_seq,
+            rss_mb: self.rss_mb,
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -275,7 +371,14 @@ impl PreviewWorker {
             active_pid: AtomicU32::new(0),
             timeout,
             temp_seq: AtomicU64::new(1),
+            event_handler: Arc::new(Mutex::new(None)),
         }
+    }
+
+    /// Registers (or clears) a listener invoked whenever the worker emits an asynchronous
+    /// `animationSubscribed` or `animationUnsubscribed` event.
+    pub fn set_animation_event_handler(&self, handler: Option<AnimationEventHandler>) {
+        *self.event_handler.lock() = handler;
     }
 
     /// Immediately kills any running worker process tree.
@@ -352,6 +455,7 @@ impl PreviewWorker {
 
         let spawn_key = SpawnKey {
             java: spec.java.clone(),
+            helper_jar_mtime: std::fs::metadata(&spec.helper_jar).and_then(|m| m.modified()).ok(),
             helper_jar: spec.helper_jar.clone(),
             engine_dir: spec.engine_dir.clone(),
         };
@@ -427,6 +531,207 @@ impl PreviewWorker {
         self.finish_render(running, id, &req, &tmp_png, out_png, effective_timeout, cancel)
     }
 
+    /// Starts a live interactive or animation preview session backed by a loopback HTTP frame stream.
+    #[allow(clippy::too_many_arguments)]
+    pub fn start_interactive_session(
+        &self,
+        spec: &WorkerLaunchSpec,
+        fqcn: &str,
+        method: &str,
+        config: &ComposeRenderConfig,
+        animation_clock: bool,
+        auto_pump: bool,
+        timeout: Duration,
+        allow_restart_reset: bool,
+        cancel: &CancellationToken,
+    ) -> IdeResult<InteractiveSessionInfo> {
+        let _guard = self.render_lock.lock();
+        if cancel.is_cancelled() {
+            return Err(IdeError::cancelled());
+        }
+
+        let effective_timeout = if timeout.is_zero() { COMPOSE_RENDER_TIMEOUT } else { timeout };
+        let mut running = self.take_and_configure(spec, effective_timeout, allow_restart_reset, cancel)?;
+
+        let mut cfg_json = serde_json::to_value(config).map_err(|e| IdeError::internal(e.to_string()))?;
+        if let Some(map) = cfg_json.as_object_mut() {
+            map.insert("animationClock".to_owned(), serde_json::Value::Bool(animation_clock));
+        }
+
+        let id = self.next_id();
+        let req = serde_json::json!({
+            "id": id,
+            "op": "session_start",
+            "fqcn": fqcn,
+            "method": method,
+            "config": cfg_json,
+            "frameStreamPort": 0,
+            "autoPump": auto_pump,
+        });
+
+        match self.round_trip(&mut running, id, &req, effective_timeout, cancel) {
+            Ok(RoundTrip::Ok(resp)) => {
+                self.state.lock().running = Some(running);
+                Ok(resp.into_session_info())
+            }
+            Ok(RoundTrip::WorkerError(msg)) => {
+                self.state.lock().running = Some(running);
+                Err(IdeError::internal(msg))
+            }
+            Err(err) => {
+                self.abort_running(running, &err);
+                Err(err)
+            }
+        }
+    }
+
+    /// Dispatches a pointer touch event (`down` | `move` | `up` | `cancel`) to the active interactive session.
+    pub fn send_touch(&self, action: &str, x: i32, y: i32, cancel: &CancellationToken) -> IdeResult<()> {
+        let id = self.next_id();
+        let req = serde_json::json!({
+            "id": id,
+            "op": "touch",
+            "action": action,
+            "x": x,
+            "y": y,
+        });
+        let _ = self.send_active_session_req(id, &req, Duration::from_secs(10), cancel)?;
+        Ok(())
+    }
+
+    /// Dispatches a key event (e.g. `BACK`, `ENTER`, `TAB`, `DEL`, or single character) to the active session.
+    pub fn send_key(&self, key: &str, cancel: &CancellationToken) -> IdeResult<()> {
+        let id = self.next_id();
+        let req = serde_json::json!({
+            "id": id,
+            "op": "key",
+            "key": key,
+        });
+        let _ = self.send_active_session_req(id, &req, Duration::from_secs(10), cancel)?;
+        Ok(())
+    }
+
+    /// Seeks the `PreviewAnimationClock` to `time_ms` (optionally scoped to one animation id).
+    pub fn set_clock_time(
+        &self,
+        animation: Option<&str>,
+        time_ms: u64,
+        cancel: &CancellationToken,
+    ) -> IdeResult<InteractiveSessionInfo> {
+        let id = self.next_id();
+        let mut req = serde_json::json!({
+            "id": id,
+            "op": "set_clock_time",
+            "timeMs": time_ms,
+        });
+        if let Some(anim) = animation {
+            req["animation"] = serde_json::json!(anim);
+        }
+        let resp = self.send_active_session_req(id, &req, Duration::from_secs(15), cancel)?;
+        Ok(resp.into_session_info())
+    }
+
+    /// Updates a tracked animation's from/to states in `PreviewAnimationClock` and re-renders.
+    pub fn update_animation_states(
+        &self,
+        animation: &str,
+        from_state: Option<&str>,
+        to_state: Option<&str>,
+        cancel: &CancellationToken,
+    ) -> IdeResult<InteractiveSessionInfo> {
+        let id = self.next_id();
+        let mut req = serde_json::json!({
+            "id": id,
+            "op": "update_animation_states",
+            "animation": animation,
+        });
+        if let Some(from) = from_state {
+            req["fromState"] = serde_json::json!(from);
+        }
+        if let Some(to) = to_state {
+            req["toState"] = serde_json::json!(to);
+        }
+        let resp = self.send_active_session_req(id, &req, Duration::from_secs(15), cancel)?;
+        Ok(resp.into_session_info())
+    }
+
+    /// Queries the current status, URLs, and tracked animations of the active interactive session.
+    pub fn session_info(&self, cancel: &CancellationToken) -> IdeResult<InteractiveSessionInfo> {
+        let id = self.next_id();
+        let req = serde_json::json!({
+            "id": id,
+            "op": "session_info",
+        });
+        let resp = self.send_active_session_req(id, &req, Duration::from_secs(10), cancel)?;
+        Ok(resp.into_session_info())
+    }
+
+    /// Stops any active interactive/animation session while keeping the resident JVM warm.
+    pub fn stop_interactive_session(&self) -> IdeResult<()> {
+        let _guard = self.render_lock.lock();
+        let existing = self.state.lock().running.take();
+        let Some(mut running) = existing else {
+            return Ok(());
+        };
+        if !matches!(running.child.try_wait(), Ok(None)) {
+            self.active_pid.store(0, Ordering::Release);
+            running.kill_and_reap();
+            return Ok(());
+        }
+        let id = self.next_id();
+        let req = serde_json::json!({
+            "id": id,
+            "op": "session_stop",
+        });
+        let cancel = CancellationToken::new();
+        match self.round_trip(&mut running, id, &req, Duration::from_secs(5), &cancel) {
+            Ok(RoundTrip::Ok(_)) | Ok(RoundTrip::WorkerError(_)) => {
+                self.state.lock().running = Some(running);
+                Ok(())
+            }
+            Err(err) => {
+                self.abort_running(running, &err);
+                Ok(())
+            }
+        }
+    }
+
+    fn send_active_session_req(
+        &self,
+        id: u64,
+        req: &serde_json::Value,
+        timeout: Duration,
+        cancel: &CancellationToken,
+    ) -> IdeResult<RawWorkerResponse> {
+        let _guard = self.render_lock.lock();
+        if cancel.is_cancelled() {
+            return Err(IdeError::cancelled());
+        }
+        let existing = self.state.lock().running.take();
+        let Some(mut running) = existing else {
+            return Err(IdeError::unavailable("No active Android preview session."));
+        };
+        if !matches!(running.child.try_wait(), Ok(None)) {
+            self.active_pid.store(0, Ordering::Release);
+            running.kill_and_reap();
+            return Err(IdeError::unavailable("Android preview worker is no longer running."));
+        }
+        match self.round_trip(&mut running, id, req, timeout, cancel) {
+            Ok(RoundTrip::Ok(resp)) => {
+                self.state.lock().running = Some(running);
+                Ok(resp)
+            }
+            Ok(RoundTrip::WorkerError(msg)) => {
+                self.state.lock().running = Some(running);
+                Err(IdeError::internal(msg))
+            }
+            Err(err) => {
+                self.abort_running(running, &err);
+                Err(err)
+            }
+        }
+    }
+
     fn take_and_configure(
         &self,
         spec: &WorkerLaunchSpec,
@@ -436,6 +741,7 @@ impl PreviewWorker {
     ) -> IdeResult<RunningChild> {
         let spawn_key = SpawnKey {
             java: spec.java.clone(),
+            helper_jar_mtime: std::fs::metadata(&spec.helper_jar).and_then(|m| m.modified()).ok(),
             helper_jar: spec.helper_jar.clone(),
             engine_dir: spec.engine_dir.clone(),
         };
@@ -518,6 +824,7 @@ impl PreviewWorker {
             width: resp.width,
             height: resp.height,
             diagnostics: resp.diagnostics,
+            view_infos: resp.view_infos,
             filtered_stub_count: resp.filtered_stub_count,
             rss_mb: effective_rss_mb,
         };
@@ -563,7 +870,7 @@ impl PreviewWorker {
             }
         }
 
-        let running = spawn_worker_child(spawn_key)?;
+        let running = spawn_worker_child(spawn_key, self.event_handler.clone())?;
         self.active_pid.store(running.pid, Ordering::Release);
         Ok(running)
     }
@@ -677,7 +984,32 @@ impl PreviewWorker {
     }
 }
 
-fn spawn_worker_child(spec: &SpawnKey) -> IdeResult<RunningChild> {
+fn parse_worker_animation_event(line: &str) -> Option<WorkerAnimationEvent> {
+    #[derive(Deserialize)]
+    struct RawEvent {
+        event: String,
+        #[serde(default)]
+        animation: Option<TrackedAnimation>,
+        #[serde(default, rename = "maxDurationMs")]
+        max_duration_ms: u64,
+        #[serde(default, rename = "animationId")]
+        animation_id: Option<String>,
+    }
+    let parsed: RawEvent = serde_json::from_str(line).ok()?;
+    match parsed.event.as_str() {
+        "animationSubscribed" => Some(WorkerAnimationEvent::Subscribed {
+            animation: parsed.animation?,
+            max_duration_ms: parsed.max_duration_ms,
+        }),
+        "animationUnsubscribed" => Some(WorkerAnimationEvent::Unsubscribed { animation_id: parsed.animation_id? }),
+        _ => None,
+    }
+}
+
+fn spawn_worker_child(
+    spec: &SpawnKey,
+    event_handler: Arc<Mutex<Option<AnimationEventHandler>>>,
+) -> IdeResult<RunningChild> {
     let jars_dir = spec.engine_dir.join("jars");
     let cp_dir = if jars_dir.is_dir() { jars_dir } else { spec.engine_dir.clone() };
     let sep = if cfg!(windows) { ";" } else { ":" };
@@ -716,6 +1048,14 @@ fn spawn_worker_child(spec: &SpawnKey) -> IdeResult<RunningChild> {
                 match reader.read_line(&mut buf) {
                     Ok(0) => break,
                     Ok(_) => {
+                        let trimmed = buf.trim();
+                        if let Some(ev) = parse_worker_animation_event(trimmed) {
+                            let cb = event_handler.lock().clone();
+                            if let Some(cb) = cb {
+                                cb(ev);
+                            }
+                            continue;
+                        }
                         if tx.send(Ok(buf.clone())).is_err() {
                             break;
                         }
@@ -829,6 +1169,48 @@ mod tests {
     use super::*;
 
     #[test]
+    fn parses_async_animation_events_and_ignores_normal_responses() {
+        let sub = r#"{"event":"animationSubscribed","animation":{"id":"anim_1","label":"buttonColor","type":"ANIMATE_X_AS_STATE","states":["Color(0.4, 0.3, 0.6, 1.0)"]},"maxDurationMs":128}"#;
+        assert_eq!(
+            parse_worker_animation_event(sub),
+            Some(WorkerAnimationEvent::Subscribed {
+                animation: TrackedAnimation {
+                    id: "anim_1".into(),
+                    label: "buttonColor".into(),
+                    kind: "ANIMATE_X_AS_STATE".into(),
+                    states: vec!["Color(0.4, 0.3, 0.6, 1.0)".into()],
+                },
+                max_duration_ms: 128,
+            })
+        );
+
+        let unsub = r#"{"event":"animationUnsubscribed","animationId":"anim_1"}"#;
+        assert_eq!(
+            parse_worker_animation_event(unsub),
+            Some(WorkerAnimationEvent::Unsubscribed { animation_id: "anim_1".into() })
+        );
+
+        let normal = r#"{"id":1,"ok":true,"hasClock":true,"maxDurationMs":128}"#;
+        assert_eq!(parse_worker_animation_event(normal), None);
+    }
+
+    #[test]
+    fn deserializes_interactive_session_response() {
+        let json = r#"{"id":7,"ok":true,"frameUrl":"http://localhost:54321/frame?token=abc","streamUrl":"http://localhost:54321/stream?token=abc","hasClock":true,"maxDurationMs":250,"framesRendered":12,"idleEntered":false,"animations":[{"id":"anim_1","label":"buttonColor","type":"ANIMATE_X_AS_STATE","states":["A","B"]}],"frameSeq":4,"rssMb":645}"#;
+        let raw: RawWorkerResponse = serde_json::from_str(json).unwrap();
+        let info = raw.into_session_info();
+        assert_eq!(info.frame_url.as_deref(), Some("http://localhost:54321/frame?token=abc"));
+        assert_eq!(info.stream_url.as_deref(), Some("http://localhost:54321/stream?token=abc"));
+        assert!(info.has_clock);
+        assert_eq!(info.max_duration_ms, 250);
+        assert_eq!(info.frames_rendered, 12);
+        assert!(!info.idle_entered);
+        assert_eq!(info.frame_seq, Some(4));
+        assert_eq!(info.animations.len(), 1);
+        assert_eq!(info.animations[0].label, "buttonColor");
+    }
+
+    #[test]
     fn restart_limiter_allows_three_failures_per_five_minutes_then_blocks() {
         let base = Instant::now();
         let mut limiter = RestartLimiter::new(RESTART_WINDOW, MAX_RESTARTS_IN_WINDOW);
@@ -902,6 +1284,7 @@ mod tests {
             spawn_key: SpawnKey {
                 java: PathBuf::from("java"),
                 helper_jar: PathBuf::from("helper.jar"),
+                helper_jar_mtime: None,
                 engine_dir: PathBuf::from("engine"),
             },
             configured: None,

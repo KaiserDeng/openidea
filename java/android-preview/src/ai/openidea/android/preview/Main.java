@@ -491,6 +491,21 @@ public final class Main {
             diags.add(item);
         }
         resp.add("diagnostics", diags);
+        JsonArray views = new JsonArray();
+        for (ComposeSession.InspectViewInfo v : outcome.viewInfos) {
+            JsonObject item = new JsonObject();
+            item.addProperty("name", v.name);
+            item.addProperty("fileName", v.fileName);
+            item.addProperty("lineNumber", v.lineNumber);
+            item.addProperty("packageHash", v.packageHash);
+            item.addProperty("left", v.left);
+            item.addProperty("top", v.top);
+            item.addProperty("right", v.right);
+            item.addProperty("bottom", v.bottom);
+            item.addProperty("depth", v.depth);
+            views.add(item);
+        }
+        resp.add("viewInfos", views);
         Runtime rt = Runtime.getRuntime();
         long usedMb = (rt.totalMemory() - rt.freeMemory()) / (1024 * 1024);
         resp.addProperty("rssMb", usedMb);

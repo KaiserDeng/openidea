@@ -5,7 +5,7 @@ use super::blocking;
 use super::build as build_ops;
 use crate::ops::Channel;
 use crate::{Host, Project};
-use ide_android_preview::cache::{CacheMeta, CacheStats, DEFAULT_MAX_CACHED_PNGS, PreviewCache};
+use ide_android_preview::cache::{CacheStats, PreviewCache};
 use ide_android_preview::compose::{
     ComposePreviewItem, ComposeRenderConfig, detect_compose_preview_in_file, parse_kotlin_package,
 };
@@ -16,13 +16,15 @@ use ide_android_preview::engine::{
 use ide_android_preview::jdk::{MIN_PREVIEW_JAVA, resolve_jdk};
 use ide_android_preview::res::{ResolvedLayoutContext, resolve_layout_context};
 use ide_android_preview::worker::{
-    COMPOSE_RENDER_TIMEOUT, PreviewDiagnostic, RenderConfig, WorkerLaunchSpec, XML_RENDER_TIMEOUT,
+    COMPOSE_RENDER_TIMEOUT, InteractiveSessionInfo, PreviewDiagnostic, PreviewViewInfo, RenderConfig,
+    WorkerAnimationEvent, WorkerLaunchSpec, XML_RENDER_TIMEOUT,
 };
 use ide_build::android_preview::{
     PreviewGradleModel, PreviewModelRequest, extract_preview_model, load_cached_preview_model,
 };
 use ide_command::command;
-use ide_core::{CancellationToken, IdeError, IdeResult, IpcPath, RequestId};
+use ide_core::event::AndroidPreviewAnimationItem;
+use ide_core::{CancellationToken, IdeError, IdeEvent, IdeResult, IpcPath, RequestId, SharedSink, TaskId};
 use ide_sdk::java::{Jdk, add_jdk_root, jdk_at, jdtls_jdks, rescan_jdks};
 use ide_tools::platform::{Arch, Os, Platform};
 use ide_tools::{InstallEvent, Tools};
@@ -157,11 +159,59 @@ pub struct AndroidPreviewRenderResult {
     pub width: u32,
     pub height: u32,
     pub diagnostics: Vec<PreviewDiagnostic>,
+    #[serde(default)]
+    pub view_infos: Vec<PreviewViewInfo>,
     pub cached: bool,
     pub resolved_theme: String,
     pub module_path: Option<String>,
     pub variant: Option<String>,
     pub has_ui_tooling: Option<bool>,
+}
+
+/// Parameters for starting a live interactive or animation preview session for a Compose `@Preview`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct AndroidPreviewSessionStartRequest {
+    pub file_path: PathBuf,
+    pub fqcn: String,
+    pub method: String,
+    #[serde(default)]
+    pub width_dp: Option<u32>,
+    #[serde(default)]
+    pub height_dp: Option<u32>,
+    pub density: u32,
+    pub night: bool,
+    pub locale: String,
+    #[serde(default)]
+    pub font_scale: Option<f32>,
+    #[serde(default)]
+    pub show_background: Option<bool>,
+    #[serde(default)]
+    pub background_color: Option<String>,
+    #[serde(default)]
+    pub show_system_ui: Option<bool>,
+    #[serde(default)]
+    pub wallpaper: Option<i32>,
+    #[serde(default)]
+    pub device: Option<String>,
+    #[serde(default)]
+    pub theme: Option<String>,
+    pub api_level: u32,
+    #[serde(default)]
+    pub preview_wrapper_provider: Option<String>,
+    #[serde(default)]
+    pub parameter_provider: Option<String>,
+    #[serde(default)]
+    pub parameter_provider_index: Option<u32>,
+    /// Enable `PreviewAnimationClock` (Animation Preview mode).
+    #[serde(default)]
+    pub animation_clock: bool,
+    /// Enable background ~30fps frame pump (Interactive Mode).
+    #[serde(default)]
+    pub auto_pump: bool,
+    /// When `true`, compiles the owning module/variant via Gradle before starting the session.
+    #[serde(default)]
+    pub compile: bool,
 }
 
 fn arch_label(arch: Arch) -> &'static str {
@@ -303,9 +353,50 @@ fn resolve_gradle_preview_model(
         return Ok((Some(cached), false));
     }
 
+    struct PreviewCompileTask {
+        id: TaskId,
+        title: String,
+        sink: SharedSink,
+        _cancel: ide_core::task::CancelHandle,
+    }
+
+    impl PreviewCompileTask {
+        fn start(sink: SharedSink, title: String, cancel: &CancellationToken) -> Self {
+            let id = TaskId::next();
+            let c = cancel.clone();
+            let handle = ide_core::task::on_cancel(id, move || c.cancel());
+            let task = Self { id, title, sink, _cancel: handle };
+            task.emit(Some("Starting Gradle…".into()), false);
+            task
+        }
+
+        fn emit(&self, message: Option<String>, done: bool) {
+            self.sink.emit(IdeEvent::Task {
+                id: self.id,
+                title: self.title.clone(),
+                message,
+                fraction: None,
+                done,
+                cancellable: !done,
+            });
+        }
+    }
+
+    impl Drop for PreviewCompileTask {
+        fn drop(&mut self) {
+            self.emit(None, true);
+        }
+    }
+
     let offline = false;
 
     let run_extract = |should_compile: bool| -> IdeResult<PreviewGradleModel> {
+        let title = if should_compile {
+            format!("Building Android Preview ({})", target.module_path)
+        } else {
+            format!("Loading Android Preview ({})", target.module_path)
+        };
+        let task = PreviewCompileTask::start(project.sink.clone(), title, cancel);
         let req = PreviewModelRequest {
             project_root: &project.root,
             build_dir: &target.build_dir,
@@ -320,6 +411,7 @@ fn resolve_gradle_preview_model(
         };
         extract_preview_model(&req, cancel, &|msg| {
             tracing::debug!(target: "ide_host::android_preview", "{msg}");
+            task.emit(Some(msg.to_owned()), false);
         })
     };
 
@@ -696,36 +788,8 @@ pub async fn android_preview_render(
 
                 let cp_fp = PreviewCache::fingerprint_classpath(&ctx.class_dirs, &ctx.classpath);
                 let cache = PreviewCache::for_project(&data_dir, &project.root);
-                let key = PreviewCache::compute_xml_key(
-                    ENGINE_VERSION,
-                    &req.file_path,
-                    &ctx.res_dirs,
-                    &ctx.aar_res_dirs,
-                    &ctx.asset_dirs,
-                    &ctx.manifest_paths,
-                    &cp_fp,
-                    &config,
-                )?;
-
-                if !req.force
-                    && let Some(hit) = cache.lookup(&key)
-                {
-                    return Ok(AndroidPreviewRenderResult {
-                        png_path: hit.png_path.into(),
-                        version: key,
-                        width: hit.meta.width,
-                        height: hit.meta.height,
-                        diagnostics: hit.meta.diagnostics,
-                        cached: true,
-                        resolved_theme,
-                        module_path: ctx.module_path,
-                        variant: ctx.variant,
-                        has_ui_tooling: ctx.has_ui_tooling,
-                    });
-                }
-
                 cache.ensure_dir()?;
-                let out_png = cache.path_for(&key);
+                let out_png = cache.path_for("latest");
                 let spec = WorkerLaunchSpec {
                     java: jdk.java,
                     helper_jar,
@@ -740,19 +804,8 @@ pub async fn android_preview_render(
 
                 let rendered =
                     project.android_preview.render_xml(&spec, &req.file_path, &out_png, &config, req.force, &cancel)?;
-                let meta = CacheMeta {
-                    width: rendered.width,
-                    height: rendered.height,
-                    diagnostics: rendered.diagnostics.clone(),
-                };
-                let _ = cache.write_meta(&key, &meta);
-                cache.prune(DEFAULT_MAX_CACHED_PNGS);
-
-                let version = if req.force {
-                    format!("{key}-{}", FORCED_RENDER_SEQ.fetch_add(1, Ordering::Relaxed))
-                } else {
-                    key
-                };
+                let view_infos = resolve_view_info_paths(&project.root, &req.file_path, rendered.view_infos);
+                let version = format!("render-{}", FORCED_RENDER_SEQ.fetch_add(1, Ordering::Relaxed));
 
                 Ok(AndroidPreviewRenderResult {
                     png_path: rendered.png_path.into(),
@@ -760,6 +813,7 @@ pub async fn android_preview_render(
                     width: rendered.width,
                     height: rendered.height,
                     diagnostics: rendered.diagnostics,
+                    view_infos,
                     cached: false,
                     resolved_theme,
                     module_path: ctx.module_path,
@@ -781,7 +835,7 @@ pub async fn android_preview_render(
                     .filter(|s| !s.is_empty())
                     .ok_or_else(|| IdeError::invalid("Compose preview render requires `method`."))?;
 
-                let (gradle_model, compiled) =
+                let (gradle_model, _) =
                     resolve_gradle_preview_model(&project, &ctx, req.compile, true, &cancel)?;
                 if let Some(gm) = gradle_model.as_ref() {
                     ctx.apply_gradle_preview_model(gm);
@@ -847,38 +901,8 @@ pub async fn android_preview_render(
 
                 let cp_fp = PreviewCache::fingerprint_classpath(&ctx.class_dirs, &ctx.classpath);
                 let cache = PreviewCache::for_project(&data_dir, &project.root);
-                let key = PreviewCache::compute_compose_key(
-                    ENGINE_VERSION,
-                    fqcn,
-                    method,
-                    &ctx.res_dirs,
-                    &ctx.aar_res_dirs,
-                    &ctx.asset_dirs,
-                    &ctx.manifest_paths,
-                    &cp_fp,
-                    &compose_cfg,
-                )?;
-
-                if !req.force
-                    && !compiled
-                    && let Some(hit) = cache.lookup(&key)
-                {
-                    return Ok(AndroidPreviewRenderResult {
-                        png_path: hit.png_path.into(),
-                        version: key,
-                        width: hit.meta.width,
-                        height: hit.meta.height,
-                        diagnostics: hit.meta.diagnostics,
-                        cached: true,
-                        resolved_theme,
-                        module_path: ctx.module_path,
-                        variant: ctx.variant,
-                        has_ui_tooling: ctx.has_ui_tooling,
-                    });
-                }
-
                 cache.ensure_dir()?;
-                let out_png = cache.path_for(&key);
+                let out_png = cache.path_for("latest");
                 let spec = WorkerLaunchSpec {
                     java: jdk.java,
                     helper_jar,
@@ -904,19 +928,8 @@ pub async fn android_preview_render(
                     req.force || req.compile,
                     &cancel,
                 )?;
-                let meta = CacheMeta {
-                    width: rendered.width,
-                    height: rendered.height,
-                    diagnostics: rendered.diagnostics.clone(),
-                };
-                let _ = cache.write_meta(&key, &meta);
-                cache.prune(DEFAULT_MAX_CACHED_PNGS);
-
-                let version = if req.force || compiled {
-                    format!("{key}-{}", FORCED_RENDER_SEQ.fetch_add(1, Ordering::Relaxed))
-                } else {
-                    key
-                };
+                let view_infos = resolve_view_info_paths(&project.root, &req.file_path, rendered.view_infos);
+                let version = format!("render-{}", FORCED_RENDER_SEQ.fetch_add(1, Ordering::Relaxed));
 
                 Ok(AndroidPreviewRenderResult {
                     png_path: rendered.png_path.into(),
@@ -924,6 +937,7 @@ pub async fn android_preview_render(
                     width: rendered.width,
                     height: rendered.height,
                     diagnostics: rendered.diagnostics,
+                    view_infos,
                     cached: false,
                     resolved_theme,
                     module_path: ctx.module_path,
@@ -939,15 +953,365 @@ pub async fn android_preview_render(
     result
 }
 
+/// Starts a live interactive or animation preview session backed by a loopback HTTP frame stream.
+#[command(trust = trusted)]
+pub async fn android_preview_session_start(
+    host: &Host,
+    window: &str,
+    request: RequestId,
+    req: AndroidPreviewSessionStartRequest,
+) -> IdeResult<InteractiveSessionInfo> {
+    host.require_trust(window)?;
+    let project = host.project(window)?;
+    let data_dir = host.local_data_dir.clone();
+    host.apply_added_jdks();
+    let cancel = host.begin_project_request(window, request);
+
+    let result = blocking(move || {
+        let started = Instant::now();
+        let platform = Platform::current();
+        let engine = installed_engine(&data_dir, platform).ok_or_else(|| {
+            IdeError::unavailable("Android preview engine is not installed. Download it to preview Compose.")
+        })?;
+        let jdks = collect_preview_jdks(&data_dir);
+        let jdk = resolve_jdk(&jdks, platform, None)?;
+        let helper_jar = ide_sdk::java::android_preview_jar(&data_dir)
+            .ok_or_else(|| IdeError::internal("Failed to extract embedded Android preview helper jar."))?;
+
+        let fqcn = req.fqcn.trim();
+        let method = req.method.trim();
+        if fqcn.is_empty() || method.is_empty() {
+            return Err(IdeError::invalid("Interactive preview session requires `fqcn` and `method`."));
+        }
+
+        let settings = project.settings.effective();
+        let reported = ide_build::reported_gradle_projects(
+            &project.root,
+            &project.build_cache_dir(),
+            &settings.languages.java.gradle,
+        );
+        let mut ctx = resolve_layout_context(
+            &project.root,
+            &reported,
+            &settings.languages.android.build_variants,
+            &req.file_path,
+        );
+
+        let (gradle_model, _) = resolve_gradle_preview_model(&project, &ctx, req.compile, true, &cancel)?;
+        if let Some(gm) = gradle_model.as_ref() {
+            ctx.apply_gradle_preview_model(gm);
+        }
+        if ctx.has_ui_tooling == Some(false) {
+            return Err(IdeError::unavailable(
+                "MISSING_UI_TOOLING: Add `debugImplementation(\"androidx.compose.ui:ui-tooling\")` to this module to render Jetpack Compose previews.",
+            ));
+        }
+
+        let explicit_theme = req
+            .theme
+            .as_deref()
+            .map(str::trim)
+            .filter(|t| !t.is_empty() && !t.eq_ignore_ascii_case("auto"))
+            .map(str::to_owned);
+
+        let compose_cfg = ComposeRenderConfig {
+            width_dp: req.width_dp.filter(|&w| w > 0).map(|w| w.clamp(32, 2048)),
+            height_dp: req.height_dp.filter(|&h| h > 0).map(|h| h.clamp(32, 4096)),
+            density: req.density.clamp(120, 640),
+            night: req.night,
+            locale: if req.locale.trim().is_empty() {
+                "en-US".to_owned()
+            } else {
+                req.locale.trim().to_owned()
+            },
+            font_scale: req.font_scale.filter(|f| f.is_finite() && *f > 0.0).unwrap_or(1.0).clamp(0.5, 3.0),
+            show_background: req.show_background.unwrap_or(true),
+            background_color: req
+                .background_color
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned),
+            show_system_ui: req.show_system_ui.unwrap_or(false),
+            wallpaper: req.wallpaper.unwrap_or(-1),
+            device: req.device.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned),
+            theme: explicit_theme,
+            api_level: if req.api_level == 0 { 35 } else { req.api_level },
+            preview_wrapper_provider: req
+                .preview_wrapper_provider
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned),
+            parameter_provider: req
+                .parameter_provider
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned),
+            parameter_provider_index: req.parameter_provider_index.unwrap_or(0),
+        };
+
+        let cp_fp = PreviewCache::fingerprint_classpath(&ctx.class_dirs, &ctx.classpath);
+        let spec = WorkerLaunchSpec {
+            java: jdk.java,
+            helper_jar,
+            engine_dir: engine.root,
+            res_dirs: ctx.res_dirs,
+            aar_res_dirs: ctx.aar_res_dirs,
+            asset_dirs: ctx.asset_dirs,
+            classpath: ctx.classpath,
+            classpath_fingerprint: cp_fp,
+            application_id: ctx.application_id,
+        };
+
+        // Forward asynchronous animation subscription events from the worker to the UI.
+        let sink = project.sink.clone();
+        let root: IpcPath = project.root.clone().into();
+        project.android_preview.set_animation_event_handler(Some(Arc::new(move |ev| match ev {
+            WorkerAnimationEvent::Subscribed { animation, max_duration_ms } => {
+                sink.emit(IdeEvent::AndroidPreviewAnimation {
+                    root: root.clone(),
+                    subscribed: true,
+                    animation: Some(AndroidPreviewAnimationItem {
+                        id: animation.id,
+                        label: animation.label,
+                        kind: animation.kind,
+                        states: animation.states,
+                    }),
+                    animation_id: None,
+                    max_duration_ms: Some(max_duration_ms),
+                });
+            }
+            WorkerAnimationEvent::Unsubscribed { animation_id } => {
+                sink.emit(IdeEvent::AndroidPreviewAnimation {
+                    root: root.clone(),
+                    subscribed: false,
+                    animation: None,
+                    animation_id: Some(animation_id),
+                    max_duration_ms: None,
+                });
+            }
+        })));
+
+        let elapsed = started.elapsed();
+        let remaining = COMPOSE_RENDER_TIMEOUT.saturating_sub(elapsed).max(XML_RENDER_TIMEOUT);
+        project.android_preview.start_interactive_session(
+            &spec,
+            fqcn,
+            method,
+            &compose_cfg,
+            req.animation_clock,
+            req.auto_pump,
+            remaining,
+            req.compile,
+            &cancel,
+        )
+    })
+    .await;
+
+    host.end_request(request);
+    result
+}
+
+/// Dispatches a touch event (`down` | `move` | `up` | `cancel`) to the active interactive preview session.
+#[command(trust = trusted)]
+pub async fn android_preview_touch(host: &Host, window: &str, action: String, x: i32, y: i32) -> IdeResult<()> {
+    host.require_trust(window)?;
+    let project = host.project(window)?;
+    blocking(move || project.android_preview.send_touch(&action, x, y, &CancellationToken::new())).await
+}
+
+/// Dispatches a key event (e.g. `BACK`, `ENTER`, `TAB`, `DEL`, or character) to the active interactive session.
+#[command(trust = trusted)]
+pub async fn android_preview_key(host: &Host, window: &str, key: String) -> IdeResult<()> {
+    host.require_trust(window)?;
+    let project = host.project(window)?;
+    blocking(move || project.android_preview.send_key(&key, &CancellationToken::new())).await
+}
+
+/// Seeks the `PreviewAnimationClock` to `time_ms` (optionally scoped to one tracked animation id).
+#[command(trust = trusted)]
+pub async fn android_preview_set_clock_time(
+    host: &Host,
+    window: &str,
+    animation: Option<String>,
+    time_ms: u64,
+) -> IdeResult<InteractiveSessionInfo> {
+    host.require_trust(window)?;
+    let project = host.project(window)?;
+    blocking(move || project.android_preview.set_clock_time(animation.as_deref(), time_ms, &CancellationToken::new()))
+        .await
+}
+
+/// Updates a tracked animation's from/to states in `PreviewAnimationClock` and re-renders.
+#[command(trust = trusted)]
+pub async fn android_preview_update_animation_states(
+    host: &Host,
+    window: &str,
+    animation: String,
+    from_state: Option<String>,
+    to_state: Option<String>,
+) -> IdeResult<InteractiveSessionInfo> {
+    host.require_trust(window)?;
+    let project = host.project(window)?;
+    blocking(move || {
+        project.android_preview.update_animation_states(
+            &animation,
+            from_state.as_deref(),
+            to_state.as_deref(),
+            &CancellationToken::new(),
+        )
+    })
+    .await
+}
+
+/// Returns the current status, loopback URLs, and tracked animations of the active preview session.
+#[command(trust = trusted)]
+pub async fn android_preview_session_info(host: &Host, window: &str) -> IdeResult<InteractiveSessionInfo> {
+    host.require_trust(window)?;
+    let project = host.project(window)?;
+    blocking(move || project.android_preview.session_info(&CancellationToken::new())).await
+}
+
+/// Stops any active interactive or animation preview session while keeping the resident JVM warm.
+#[command(trust = trusted)]
+pub async fn android_preview_session_stop(host: &Host, window: &str) -> IdeResult<()> {
+    host.require_trust(window)?;
+    let project = host.project(window)?;
+    blocking(move || {
+        project.android_preview.set_animation_event_handler(None);
+        project.android_preview.stop_interactive_session()
+    })
+    .await
+}
+
 ide_command::domain!(
     android_preview:
     android_preview_clear_cache,
     android_preview_download_jdk,
     android_preview_install_engine,
+    android_preview_key,
     android_preview_list_previews,
     android_preview_render,
+    android_preview_session_info,
+    android_preview_session_start,
+    android_preview_session_stop,
+    android_preview_set_clock_time,
     android_preview_status,
+    android_preview_touch,
+    android_preview_update_animation_states,
 );
+
+/// Resolves Compose `ViewInfo` short filenames + `packageHash` against files inside `project_root`,
+/// keeping only nodes belonging to the user's workspace (filtering out Compose library internals).
+fn resolve_view_info_paths(
+    project_root: &Path,
+    preview_file: &Path,
+    view_infos: Vec<PreviewViewInfo>,
+) -> Vec<PreviewViewInfo> {
+    if view_infos.is_empty() {
+        return Vec::new();
+    }
+    let preview_file_name = preview_file.file_name().and_then(|s| s.to_str()).unwrap_or("");
+    let preview_file_str = preview_file.to_string_lossy().to_string();
+
+    let mut needed_names: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    for vi in &view_infos {
+        if !vi.file_name.is_empty() && vi.file_name != preview_file_name {
+            needed_names.insert(vi.file_name.as_str());
+        }
+    }
+
+    let mut by_name: std::collections::HashMap<String, Vec<PathBuf>> = std::collections::HashMap::new();
+    if !needed_names.is_empty() {
+        collect_matching_source_files(project_root, &needed_names, &mut by_name, 0);
+    }
+
+    let mut pkg_cache: std::collections::HashMap<PathBuf, Option<String>> = std::collections::HashMap::new();
+    let mut resolved = Vec::with_capacity(view_infos.len());
+
+    for mut vi in view_infos {
+        if vi.file_name.is_empty() || vi.line_number == 0 || vi.right <= vi.left || vi.bottom <= vi.top {
+            continue;
+        }
+        if vi.file_name == preview_file_name {
+            vi.file_path = Some(preview_file_str.clone());
+            resolved.push(vi);
+            continue;
+        }
+        let Some(candidates) = by_name.get(&vi.file_name) else {
+            continue;
+        };
+        let chosen = if candidates.len() == 1 {
+            &candidates[0]
+        } else {
+            candidates
+                .iter()
+                .find(|path| {
+                    if vi.package_hash == -1 {
+                        return false;
+                    }
+                    let pkg = pkg_cache
+                        .entry((*path).clone())
+                        .or_insert_with(|| std::fs::read_to_string(path).ok().and_then(|s| parse_kotlin_package(&s)));
+                    pkg.as_deref().is_some_and(|p| {
+                        compose_package_hash(p) == vi.package_hash || java_string_hash(p) == vi.package_hash
+                    })
+                })
+                .unwrap_or(&candidates[0])
+        };
+        vi.file_path = Some(chosen.to_string_lossy().to_string());
+        resolved.push(vi);
+    }
+    resolved
+}
+
+fn collect_matching_source_files(
+    dir: &Path,
+    needed: &std::collections::HashSet<&str>,
+    out: &mut std::collections::HashMap<String, Vec<PathBuf>>,
+    depth: usize,
+) {
+    if depth > 14 {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if ft.is_dir() {
+            if matches!(
+                name.as_str(),
+                ".git" | ".gradle" | ".idea" | ".openidea" | "build" | "target" | "node_modules" | "dist"
+            ) {
+                continue;
+            }
+            collect_matching_source_files(&path, needed, out, depth + 1);
+        } else if ft.is_file() && needed.contains(name.as_str()) {
+            out.entry(name).or_default().push(path);
+        }
+    }
+}
+
+fn java_string_hash(s: &str) -> i32 {
+    let mut h: i32 = 0;
+    for unit in s.encode_utf16() {
+        h = h.wrapping_mul(31).wrapping_add(unit as i32);
+    }
+    h
+}
+
+fn compose_package_hash(pkg: &str) -> i32 {
+    pkg.split('.').fold(0i32, |acc, part| acc.wrapping_mul(31).wrapping_add(java_string_hash(part)))
+}
 
 #[cfg(test)]
 mod tests {
