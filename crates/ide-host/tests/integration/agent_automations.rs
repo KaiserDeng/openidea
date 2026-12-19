@@ -105,6 +105,47 @@ function buildConfigOptions() {
   return opts;
 }
 
+function listBuiltinMcpTools(server) {
+  return new Promise((resolve, reject) => {
+    const childEnv = { ...process.env };
+    for (const pair of server.env || []) {
+      if (pair?.name) childEnv[pair.name] = pair.value ?? "";
+    }
+    const child = spawn(server.command, server.args || [], {
+      cwd,
+      env: childEnv,
+      stdio: ["pipe", "pipe", "pipe"]
+    });
+    const childRl = readline.createInterface({ input: child.stdout, crlfDelay: Infinity });
+    childRl.on("line", (l) => {
+      if (!l.trim()) return;
+      try {
+        const parsed = JSON.parse(l);
+        if (parsed.id === 1) {
+          child.stdin.write(JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/list", params: {} }) + "\n");
+        } else if (parsed.id === 2) {
+          child.stdin.end();
+          const names = (parsed.result?.tools || []).map((t) => t.name);
+          resolve(names);
+        }
+      } catch {}
+    });
+    child.on("error", reject);
+    child.stdin.write(
+      JSON.stringify({
+        jsonrpc: "2.0",
+        id: 1,
+        method: "initialize",
+        params: {
+          protocolVersion: "2025-06-18",
+          capabilities: {},
+          clientInfo: { name: "mock-acp", version: "1.0.0" }
+        }
+      }) + "\n"
+    );
+  });
+}
+
 function callBuiltinMcp(server, toolCalls) {
   return new Promise((resolve, reject) => {
     const childEnv = { ...process.env };
@@ -313,7 +354,7 @@ rl.on("line", (line) => {
                   prompt: `game-chain-step-${step + 1}`
                 }
               };
-      callBuiltinMcp(openidea, [nextCall]).then((results) => {
+      Promise.all([listBuiltinMcpTools(openidea), callBuiltinMcp(openidea, [nextCall])]).then(([listed, results]) => {
         send({
           jsonrpc: "2.0",
           method: "session/update",
@@ -322,7 +363,10 @@ rl.on("line", (line) => {
             update: {
               sessionUpdate: "agent_message_chunk",
               messageId: "m-chain-" + Date.now(),
-              content: { type: "text", text: "CHAIN_RESULT=" + JSON.stringify(results[0]) }
+              content: {
+                type: "text",
+                text: "CHAIN_TOOLS=" + JSON.stringify(listed) + "\nCHAIN_RESULT=" + JSON.stringify(results[0])
+              }
             }
           }
         });
@@ -349,23 +393,26 @@ rl.on("line", (line) => {
         send({ jsonrpc: "2.0", id, result: { stopReason: "end_turn" } });
         return;
       }
-      callBuiltinMcp(openidea, [
-        { name: "list_automations", arguments: {} },
-        {
-          name: "save_automation",
-          arguments: {
-            name: "Recursive Fork Bomb",
-            prompt: "try-mcp-automation",
-            provider: "mock-acp",
-            trigger: { kind: "hourly", minute: 0, timeZone: "UTC" }
+      Promise.all([
+        listBuiltinMcpTools(openidea),
+        callBuiltinMcp(openidea, [
+          { name: "list_automations", arguments: {} },
+          {
+            name: "save_automation",
+            arguments: {
+              name: "Recursive Fork Bomb",
+              prompt: "try-mcp-automation",
+              provider: "mock-acp",
+              trigger: { kind: "hourly", minute: 0, timeZone: "UTC" }
+            }
+          },
+          {
+            name: "schedule_next_run",
+            arguments: { delayMinutes: 10, prompt: "unauthorized-self-schedule" }
           }
-        },
-        {
-          name: "schedule_next_run",
-          arguments: { delayMinutes: 10, prompt: "unauthorized-self-schedule" }
-        }
+        ])
       ])
-        .then((results) => {
+        .then(([listed, results]) => {
           send({
             jsonrpc: "2.0",
             method: "session/update",
@@ -374,7 +421,10 @@ rl.on("line", (line) => {
               update: {
                 sessionUpdate: "agent_message_chunk",
                 messageId: "m-mcp-" + Date.now(),
-                content: { type: "text", text: "MCP_RESULTS=" + JSON.stringify(results) }
+                content: {
+                  type: "text",
+                  text: "MCP_TOOLS=" + JSON.stringify(listed) + "\nMCP_RESULTS=" + JSON.stringify(results)
+                }
               }
             }
           });
@@ -2689,14 +2739,31 @@ async fn scheduled_runs_cannot_recursively_mutate_automations_via_mcp_stdio_whil
     let tid = host.automations.get_run(&run.id).unwrap().task_id.unwrap();
 
     let entries = agent_entries(&host, "main", tid.clone(), None).await.unwrap();
+    let sched_tools_text = entries
+        .iter()
+        .find_map(|e| match e {
+            ide_agent::AgentEntry::Agent { text, .. } => {
+                text.lines().find_map(|l| l.strip_prefix("MCP_TOOLS=").map(str::to_owned))
+            }
+            _ => None,
+        })
+        .expect("expected MCP_TOOLS in scheduled run entries");
+    let sched_tools: Vec<String> = serde_json::from_str(&sched_tools_text).unwrap();
+    assert!(sched_tools.iter().any(|t| t == "list_automations"));
+    assert!(
+        !sched_tools.iter().any(|t| t == "save_automation" || t == "control_automation" || t == "schedule_next_run"),
+        "scheduled run with allow_agent_schedule=false must hide save/control/schedule_next_run: {sched_tools:?}"
+    );
     let agent_reply = entries
         .iter()
         .find_map(|e| match e {
-            ide_agent::AgentEntry::Agent { text, .. } if text.starts_with("MCP_RESULTS=") => Some(text.clone()),
+            ide_agent::AgentEntry::Agent { text, .. } => {
+                text.lines().find_map(|l| l.strip_prefix("MCP_RESULTS=").map(str::to_owned))
+            }
             _ => None,
         })
         .unwrap_or_else(|| panic!("expected MCP_RESULTS in entries: {entries:?}"));
-    let results: serde_json::Value = serde_json::from_str(agent_reply.trim_start_matches("MCP_RESULTS=")).unwrap();
+    let results: serde_json::Value = serde_json::from_str(&agent_reply).unwrap();
 
     // `results[0]` is `list_automations` -> succeeded (`isError: false`, lists `Seed Automation`).
     assert_eq!(results[0]["result"]["isError"], false, "list_automations should succeed: {results}");
@@ -2744,12 +2811,51 @@ async fn scheduled_runs_cannot_recursively_mutate_automations_via_mcp_stdio_whil
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     let confirm_id = confirm_id.expect("interactive turn must trigger McpRequest confirm dialog");
+    tokio::time::sleep(Duration::from_millis(30)).await;
     host.mcp_requests.answer("main", confirm_id, true, None).unwrap();
 
     wait_until("interactive turn finishes creating second automation", || {
         host.automations.list(Some(&root)).len() == 2
+            && host
+                .project("main")
+                .unwrap()
+                .agents
+                .task_snapshot(&tid)
+                .is_some_and(|t| t.status == ide_agent::AgentStatus::Ready)
     })
     .await;
+
+    // Interactive turn's `tools/list` shows save/control automation and hides `schedule_next_run`,
+    // and the built-in `save_automation` invocation records non-zero `confirm_wait_ms`!
+    let interactive_mcp_entries = agent_entries(&host, "main", tid.clone(), None).await.unwrap();
+    let interactive_tools_text = interactive_mcp_entries
+        .iter()
+        .rev()
+        .find_map(|e| match e {
+            ide_agent::AgentEntry::Agent { text, .. } => {
+                text.lines().find_map(|l| l.strip_prefix("MCP_TOOLS=").map(str::to_owned))
+            }
+            _ => None,
+        })
+        .expect("expected MCP_TOOLS in interactive turn");
+    let interactive_tools: Vec<String> = serde_json::from_str(&interactive_tools_text).unwrap();
+    assert!(interactive_tools.iter().any(|t| t == "save_automation"));
+    assert!(interactive_tools.iter().any(|t| t == "control_automation"));
+    assert!(
+        !interactive_tools.iter().any(|t| t == "schedule_next_run"),
+        "interactive turn must hide schedule_next_run"
+    );
+    let snap = project.agents.task_observability_snapshot(&tid).unwrap();
+    let save_inv = snap
+        .ide_mcp_invocations
+        .iter()
+        .find(|inv| inv.tool_name == "save_automation" && inv.ok)
+        .expect("server-side ledger must record save_automation invocation");
+    assert!(
+        save_inv.confirm_wait_ms >= 20,
+        "built-in save_automation must record confirm_wait_ms >= 20ms, got {}",
+        save_inv.confirm_wait_ms
+    );
 
     // 3. Recurring `Daily` automation (`allow_agent_schedule: true`):
     //    - `schedule_next_run` stores a ONE-TIME override (`nextRunOverrideMs` + `nextPromptOverride`)
@@ -2815,6 +2921,27 @@ async fn scheduled_runs_cannot_recursively_mutate_automations_via_mcp_stdio_whil
     assert_eq!(after_daily_r1.next_prompt_override.as_deref(), Some("game-chain-step-99"));
     assert_eq!(after_daily_r1.next_run_override_ms, Some((day1_due + 1_000 + 900_000) as f64));
     let daily_tid = after_daily_r1.last_task_id.clone().unwrap();
+    // Run #1 (scheduled turn with allow_agent_schedule=true) sees `schedule_next_run` in `tools/list`,
+    // while `save_automation` and `control_automation` are hidden.
+    let daily_r1_entries = agent_entries(&host, "main", daily_tid.clone(), None).await.unwrap();
+    let daily_r1_tools_text = daily_r1_entries
+        .iter()
+        .find_map(|e| match e {
+            ide_agent::AgentEntry::Agent { text, .. } => {
+                text.lines().find_map(|l| l.strip_prefix("CHAIN_TOOLS=").map(str::to_owned))
+            }
+            _ => None,
+        })
+        .expect("expected CHAIN_TOOLS in daily Run #1");
+    let daily_r1_tools: Vec<String> = serde_json::from_str(&daily_r1_tools_text).unwrap();
+    assert!(
+        daily_r1_tools.iter().any(|t| t == "schedule_next_run"),
+        "scheduled run with allow_agent_schedule=true must list schedule_next_run"
+    );
+    assert!(
+        !daily_r1_tools.iter().any(|t| t == "save_automation" || t == "control_automation"),
+        "scheduled run must hide save_automation and control_automation"
+    );
 
     // (a) Non-scheduled INTERACTIVE turn in `daily_tid` (the automation's own `SameTask`!) MUST be rejected!
     ide_host::ops::agent::agent_prompt(
@@ -2830,7 +2957,9 @@ async fn scheduled_runs_cannot_recursively_mutate_automations_via_mcp_stdio_whil
         host.project("main").unwrap().agents.entries(&daily_tid, None).is_ok_and(|entries| {
             entries
                 .iter()
-                .filter(|e| matches!(e, ide_agent::AgentEntry::Agent { text, .. } if text.starts_with("CHAIN_RESULT=")))
+                .filter(|e| {
+                    matches!(e, ide_agent::AgentEntry::Agent { text, .. } if text.lines().any(|l| l.starts_with("CHAIN_RESULT=")))
+                })
                 .count()
                 >= 2
         }) && host
@@ -2846,12 +2975,13 @@ async fn scheduled_runs_cannot_recursively_mutate_automations_via_mcp_stdio_whil
         .iter()
         .rev()
         .find_map(|e| match e {
-            ide_agent::AgentEntry::Agent { text, .. } if text.starts_with("CHAIN_RESULT=") => Some(text.clone()),
+            ide_agent::AgentEntry::Agent { text, .. } => {
+                text.lines().find_map(|l| l.strip_prefix("CHAIN_RESULT=").map(str::to_owned))
+            }
             _ => None,
         })
         .expect("expected CHAIN_RESULT from interactive turn");
-    let interactive_res: serde_json::Value =
-        serde_json::from_str(last_chain_reply.trim_start_matches("CHAIN_RESULT=")).unwrap();
+    let interactive_res: serde_json::Value = serde_json::from_str(&last_chain_reply).unwrap();
     assert_eq!(
         interactive_res["result"]["isError"], true,
         "interactive turn in an automation task must NOT be allowed to call schedule_next_run: {interactive_res}"

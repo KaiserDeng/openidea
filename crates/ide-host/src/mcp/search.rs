@@ -10,15 +10,16 @@ use crate::mcp::tool::{Call, Output, Param, ParamType, Tool};
 use crate::mcp::util::{INDEXING_PARTIAL_RESULT_REASON, MEDIUM_TIMEOUT};
 use crate::ops::search::SearchEvent;
 use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
-use ide_core::{CancellationToken, IdeError, IdeResult, Location, Range};
+use ide_core::{IdeError, IdeResult, Location, Range};
 use ide_search::{FileMask, FileMatches, SearchQuery, SearchScope, SearchSummary};
-use ide_vfs::EntryKind;
+use ide_vfs::ExcludeMatcher;
+use ignore::{WalkBuilder, WalkState};
 use parking_lot::Mutex;
 use serde::Serialize;
 use serde_json::{Value, json};
-use std::cell::Cell;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 pub const MAX_RESULTS_UPPER_BOUND: usize = 5000;
@@ -838,27 +839,90 @@ async fn run_search(call: &Call, query: SearchQuery) -> IdeResult<(Vec<FileMatch
 
 // --- files ---------------------------------------------------------------------
 
+/// Intersects the folders narrowed by `paths` with the literal directory prefix of `q`.
+fn narrow_walk_roots(scope_roots: Option<&[PathBuf]>, q_folder: Option<PathBuf>) -> Option<Vec<PathBuf>> {
+    match (scope_roots, q_folder) {
+        (None, None) => None,
+        (Some(dirs), None) => Some(dirs.to_vec()),
+        (None, Some(qf)) => Some(vec![qf]),
+        (Some(dirs), Some(qf)) => {
+            let mut out = Vec::new();
+            for d in dirs {
+                if d.starts_with(&qf) {
+                    out.push(d.clone());
+                } else if qf.starts_with(d) {
+                    out.push(qf.clone());
+                }
+            }
+            out.sort();
+            out.dedup_by(|inner, outer| inner.starts_with(outer));
+            Some(out)
+        }
+    }
+}
+
+/// Checks whether `dir` (strictly below `base`) or any ancestor between `base` and `dir` is
+/// ignored by `.gitignore` / `.git/info/exclude`, because `ignore::WalkBuilder` does not filter
+/// the starting root directory itself.
+fn dir_is_gitignored(base: &Path, dir: &Path) -> bool {
+    let Ok(rel) = dir.strip_prefix(base) else { return false };
+    if rel.as_os_str().is_empty() {
+        return false;
+    }
+    let mut builder = ignore::gitignore::GitignoreBuilder::new(base);
+    if let Some(repo) = base.ancestors().find(|d| d.join(".git").is_dir()) {
+        let info_exclude = repo.join(".git/info/exclude");
+        if info_exclude.is_file() {
+            let _ = builder.add(&info_exclude);
+        }
+    }
+    let mut cur = base.to_path_buf();
+    let root_ignore = cur.join(".gitignore");
+    if root_ignore.is_file() {
+        let _ = builder.add(&root_ignore);
+    }
+    for comp in rel.components() {
+        cur.push(comp);
+        if let Ok(matcher) = builder.build()
+            && matcher.matched(&cur, true).is_ignore()
+        {
+            return true;
+        }
+        let nested = cur.join(".gitignore");
+        if nested.is_file() {
+            let _ = builder.add(&nested);
+        }
+    }
+    false
+}
+
 async fn file_search(call: Call) -> IdeResult<Output> {
     let q = query(&call, "Glob pattern is empty")?;
     let (page, limit) = page(&call, DEFAULT_LIMIT)?;
     let scope = PathScope::of(&call)?;
     let include_excluded = call.flag("includeExcluded", false)?;
-    let glob = GlobSetBuilder::new()
-        .add(build_glob(&normalize_glob(&q, call.root(), &[])?)?)
-        .build()
-        .map_err(|_| IdeError::invalid(format!("Invalid glob pattern: {q}")))?;
     let root = call.root().to_path_buf();
     let content = if call.project().is_trusted() { call.project().content_roots() } else { Vec::new() };
+    let normalized_q = normalize_glob(&q, &root, &content)?;
+    let glob = GlobSetBuilder::new()
+        .add(build_glob(&normalized_q)?)
+        .build()
+        .map_err(|_| IdeError::invalid(format!("Invalid glob pattern: {q}")))?;
+    let q_folder = glob_folder(&normalized_q, &root);
+    let narrowed = narrow_walk_roots(scope.roots(), q_folder);
     // Where a folder's exclusions are matched from: the content root holding it, or the project.
     let base_of =
         |dir: &Path| content.iter().filter(|r| dir.starts_with(r)).max_by_key(|r| r.components().count()).cloned();
-    // The folders of `paths`, or the project folder and the content roots its walk does not
+    // The folders of `paths` / `q`, or the project folder and the content roots its walk does not
     // cover: those outside it and those inside it that it skips as ignored.
-    let roots: Vec<(PathBuf, PathBuf)> = match scope.roots() {
+    let roots: Vec<(PathBuf, PathBuf)> = match narrowed {
         Some(dirs) => dirs
-            .iter()
+            .into_iter()
             .filter(|d| d.is_dir())
-            .map(|d| (d.clone(), base_of(d).unwrap_or_else(|| root.clone())))
+            .map(|d| {
+                let base = base_of(&d).unwrap_or_else(|| root.clone());
+                (d, base)
+            })
             .collect(),
         None => std::iter::once(root.clone())
             .chain(
@@ -870,113 +934,136 @@ async fn file_search(call: Call) -> IdeResult<Output> {
             .map(|r| (r.clone(), r))
             .collect(),
     };
-    // Ignored names and "Exclude files" patterns, which `read_dir` does not flag, by walked root.
-    let mut excludes = Vec::new();
+    // Pre-build exclusion matchers once per base root instead of rebuilding per directory.
+    let mut excludes: Vec<(PathBuf, FileMask, ExcludeMatcher)> = Vec::new();
     if !include_excluded {
         for (_, base) in &roots {
-            if !excludes.iter().any(|(b, _)| b == base) {
-                excludes.push((base.clone(), FileMask::new(&[], &call.project().search_excludes_in(base))?));
+            if !excludes.iter().any(|(b, _, _)| b == base) {
+                let mask = FileMask::new(&[], &call.project().search_excludes_in(base))?;
+                let matcher = ExcludeMatcher::new(&call.project().exclude_globs_in(base));
+                excludes.push((base.clone(), mask, matcher));
             }
         }
     }
     let host = call.host();
-    let walk = Walk {
-        host: host.clone(),
-        window: call.window().to_owned(),
-        root,
-        include_excluded,
-        excludes,
-        glob,
-        scope,
-        limit,
-        cancel: call.cancel.clone(),
-        deadline: Instant::now() + MEDIUM_TIMEOUT,
-        timed_out: Cell::new(false),
-    };
-    let (paths, more, timed_out) = host
+    let cancel = call.cancel.clone();
+    let deadline = Instant::now() + MEDIUM_TIMEOUT;
+    let (paths, cap_hit, timed_out) = host
         .blocking(move || {
-            let mut found = Vec::new();
-            let more = roots.iter().any(|(dir, base)| walk.dir(dir, base, &mut found));
-            if walk.cancel.is_cancelled() {
+            let found = Arc::new(Mutex::new(Vec::<String>::new()));
+            let cap_hit = Arc::new(AtomicBool::new(false));
+            let timed_out = Arc::new(AtomicBool::new(false));
+            let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).min(12);
+            for (dir, base) in &roots {
+                if cancel.is_cancelled() {
+                    return Err(IdeError::cancelled());
+                }
+                if Instant::now() >= deadline {
+                    timed_out.store(true, Ordering::Relaxed);
+                    break;
+                }
+                if cap_hit.load(Ordering::Relaxed) {
+                    break;
+                }
+                let excl = excludes.iter().find(|(b, _, _)| b == base);
+                if !include_excluded && dir != base {
+                    if let Ok(rel) = dir.strip_prefix(base) {
+                        let rel_str = rel.to_string_lossy().replace('\\', "/");
+                        if excl
+                            .is_some_and(|(_, mask, matcher)| matcher.is_excluded(rel) || mask.excludes_dir(&rel_str))
+                        {
+                            continue;
+                        }
+                    }
+                    if dir_is_gitignored(base, dir) {
+                        continue;
+                    }
+                }
+                let mut builder = WalkBuilder::new(dir);
+                builder
+                    .hidden(false)
+                    .ignore(false)
+                    .git_ignore(!include_excluded)
+                    .git_global(!include_excluded)
+                    .git_exclude(!include_excluded)
+                    .parents(!include_excluded)
+                    .require_git(ide_core::ignored::inside_git_repo(dir))
+                    .follow_links(false)
+                    .threads(threads)
+                    .filter_entry(|e| e.file_name() != ".git");
+                builder.build_parallel().run(|| {
+                    let found = found.clone();
+                    let cap_hit = cap_hit.clone();
+                    let timed_out = timed_out.clone();
+                    let cancel = cancel.clone();
+                    let root = &root;
+                    let glob = &glob;
+                    let scope = &scope;
+                    Box::new(move |entry| {
+                        if cancel.is_cancelled() || cap_hit.load(Ordering::Relaxed) {
+                            return WalkState::Quit;
+                        }
+                        if Instant::now() >= deadline {
+                            timed_out.store(true, Ordering::Relaxed);
+                            return WalkState::Quit;
+                        }
+                        let Ok(entry) = entry else { return WalkState::Continue };
+                        let Some(ft) = entry.file_type() else { return WalkState::Continue };
+                        if entry.depth() == 0 && ft.is_dir() {
+                            return WalkState::Continue;
+                        }
+                        let entry_path = entry.path();
+                        if let Some((_, mask, matcher)) = excl
+                            && let Ok(rel) = entry_path.strip_prefix(base)
+                        {
+                            if matcher.is_excluded(rel) {
+                                return if ft.is_dir() { WalkState::Skip } else { WalkState::Continue };
+                            }
+                            let in_base = rel.to_string_lossy().replace('\\', "/");
+                            if ft.is_dir() {
+                                if mask.excludes_dir(&in_base) {
+                                    return WalkState::Skip;
+                                }
+                                return WalkState::Continue;
+                            }
+                            if !mask.matches(&in_base) {
+                                return WalkState::Continue;
+                            }
+                        } else if ft.is_dir() {
+                            return WalkState::Continue;
+                        }
+                        if !ft.is_file() {
+                            return WalkState::Continue;
+                        }
+                        let path = relative_to_root(root, entry_path)
+                            .unwrap_or_else(|| entry_path.to_string_lossy().replace('\\', "/"));
+                        if glob.is_match(&path) && scope.matches(&path) {
+                            let mut guard = found.lock();
+                            if guard.len() > MAX_RESULTS_UPPER_BOUND {
+                                cap_hit.store(true, Ordering::Relaxed);
+                                return WalkState::Quit;
+                            }
+                            guard.push(path);
+                        }
+                        WalkState::Continue
+                    })
+                });
+            }
+            if cancel.is_cancelled() {
                 return Err(IdeError::cancelled());
             }
-            Ok((found, more, walk.timed_out.get()))
+            let mut paths = std::mem::take(&mut *found.lock());
+            paths.sort();
+            paths.dedup();
+            Ok((paths, cap_hit.load(Ordering::Relaxed), timed_out.load(Ordering::Relaxed)))
         })
         .await?;
+    let more = paths.len() > limit || cap_hit || timed_out;
     let mut items: Vec<SearchItem> =
-        paths.into_iter().map(|file_path| SearchItem { file_path, ..Default::default() }).collect();
+        paths.into_iter().take(limit).map(|file_path| SearchItem { file_path, ..Default::default() }).collect();
     let next_offset = skip(page, &mut items, more);
     let partial_result_reason = timed_out.then_some(SEARCH_TIMEOUT_PARTIAL_RESULT_REASON);
     Output::json(SearchResult { items, more, next_offset, partial_result_reason })
-}
-
-struct Walk {
-    host: Arc<crate::Host>,
-    window: String,
-    root: PathBuf,
-    include_excluded: bool,
-    excludes: Vec<(PathBuf, FileMask)>,
-    glob: GlobSet,
-    scope: PathScope,
-    limit: usize,
-    cancel: CancellationToken,
-    deadline: Instant,
-    timed_out: Cell<bool>,
-}
-
-impl Walk {
-    /// Collects matching files under `dir` (inside the walked root `base`) depth first in
-    /// name order; true when it stopped early: more than `limit` match or the time ran out.
-    fn dir(&self, dir: &Path, base: &Path, found: &mut Vec<String>) -> bool {
-        let Ok(mut entries) = tokio::runtime::Handle::current().block_on(crate::ops::fs::fs_read_dir(
-            &self.host,
-            &self.window,
-            dir.to_path_buf(),
-        )) else {
-            return false;
-        };
-        entries.sort_by(|a, b| a.name.cmp(&b.name));
-        for entry in entries {
-            if self.cancel.is_cancelled() {
-                return false;
-            }
-            if Instant::now() >= self.deadline {
-                self.timed_out.set(true);
-                return true;
-            }
-            if entry.name == ".git" || (!self.include_excluded && (entry.ignored || entry.excluded)) {
-                continue;
-            }
-            let Ok(in_base) = entry.path.strip_prefix(base) else { continue };
-            let in_base = in_base.to_string_lossy().replace('\\', "/");
-            let mask = self.excludes.iter().find(|(b, _)| b == base).map(|(_, m)| m);
-            if mask.is_some_and(|m| !m.matches(&in_base) || (entry.kind == EntryKind::Dir && m.excludes_dir(&in_base)))
-            {
-                continue;
-            }
-            match entry.kind {
-                // Symlinked directories are not followed (they may loop).
-                EntryKind::Dir => {
-                    if self.dir(&entry.path, base, found) {
-                        return true;
-                    }
-                }
-                EntryKind::File => {
-                    // Files of content roots outside the project go by absolute path, with `/` as elsewhere.
-                    let path = relative_to_root(&self.root, &entry.path)
-                        .unwrap_or_else(|| entry.path.to_string_lossy().replace('\\', "/"));
-                    if self.glob.is_match(&path) && self.scope.matches(&path) {
-                        if found.len() == self.limit {
-                            return true;
-                        }
-                        found.push(path);
-                    }
-                }
-                _ => {}
-            }
-        }
-        false
-    }
 }
 
 // --- symbols -------------------------------------------------------------------
@@ -1232,5 +1319,37 @@ mod tests {
         assert_eq!(s.masks.unwrap().0, ["attached/src/**"]);
         let unattached = PathScope::new(&root, &[], &[format!("{shown}/src/**")]);
         assert!(unattached.err().unwrap().message.contains("outside of the project directory"));
+    }
+
+    #[test]
+    fn narrow_walk_roots_intersects_paths_and_query_prefix() {
+        let (_dir, root) = root();
+        let src = root.join("src");
+        let sub = src.join("sub");
+        let lib = root.join("lib");
+        assert_eq!(narrow_walk_roots(None, None), None);
+        assert_eq!(narrow_walk_roots(None, Some(src.clone())), Some(vec![src.clone()]));
+        assert_eq!(narrow_walk_roots(Some(std::slice::from_ref(&src)), None), Some(vec![src.clone()]));
+        // Narrower query prefix wins over broader scope root.
+        assert_eq!(narrow_walk_roots(Some(std::slice::from_ref(&src)), Some(sub.clone())), Some(vec![sub.clone()]));
+        // Narrower scope root wins over broader query prefix.
+        assert_eq!(narrow_walk_roots(Some(std::slice::from_ref(&sub)), Some(src.clone())), Some(vec![sub]));
+        // Disjoint query prefix and scope root yield an empty root list.
+        assert_eq!(narrow_walk_roots(Some(std::slice::from_ref(&lib)), Some(src)), Some(Vec::new()));
+    }
+
+    #[test]
+    fn dir_is_gitignored_detects_ignored_starting_directories() {
+        let (_dir, root) = root();
+        std::fs::write(root.join(".gitignore"), "ignored/\n").unwrap();
+        std::fs::create_dir_all(root.join("ignored/nested")).unwrap();
+        std::fs::create_dir_all(root.join("kept/sub")).unwrap();
+        std::fs::write(root.join("kept/.gitignore"), "sub/\n").unwrap();
+
+        assert!(!dir_is_gitignored(&root, &root));
+        assert!(dir_is_gitignored(&root, &root.join("ignored")));
+        assert!(dir_is_gitignored(&root, &root.join("ignored/nested")));
+        assert!(!dir_is_gitignored(&root, &root.join("kept")));
+        assert!(dir_is_gitignored(&root, &root.join("kept/sub")));
     }
 }
