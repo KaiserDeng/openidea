@@ -46,7 +46,7 @@ pub fn browser_failed(app: &AppHandle) -> bool {
 /// `0x80010108` = decimal `2147680264`). Matches the HRESULT in any of the shapes wry's
 /// `Display` has used (hex and decimal) and the symbolic name, so a formatting change in
 /// wry doesn't silently unhook the recovery.
-pub(crate) fn is_webview_disconnected_error(error: &impl std::fmt::Display) -> bool {
+pub(crate) fn is_webview_disconnected_error(error: &(impl std::fmt::Display + ?Sized)) -> bool {
     let text = format!("{error:#}");
     text.contains("0x80010108") || text.contains("2147680264") || text.contains("RPC_E_DISCONNECTED")
 }
@@ -70,12 +70,6 @@ pub fn browser_disconnected(app: &AppHandle, error: &impl std::fmt::Display) -> 
     }
     true
 }
-
-/// Readable error returned to the frontend when a new window fails because the WebView2
-/// browser disconnected: the user sees why new windows are unavailable and what recovers
-/// them, instead of the raw COM error.
-pub(crate) const NEW_WINDOW_UNAVAILABLE_MESSAGE: &str = "New windows are unavailable because the Windows web engine (WebView2) has disconnected. \
-     Please restart OpenIDEA to restore it; existing windows may keep working until then.";
 
 /// Not through the main thread: it may be stuck in a call to the dead browser, and the
 /// prompt must not run inline inside WebView2's STA callback either.

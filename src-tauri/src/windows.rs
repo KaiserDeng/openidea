@@ -1273,7 +1273,7 @@ fn build_project_window(app: &AppHandle, mut config: WindowConfig) -> IdeResult<
             #[cfg(not(target_os = "windows"))]
             let disconnected = false;
             if disconnected {
-                IdeError::internal(crate::windows_webview_recovery::NEW_WINDOW_UNAVAILABLE_MESSAGE.to_owned())
+                IdeError::internal(NEW_WINDOW_UNAVAILABLE_MESSAGE.to_owned())
             } else {
                 IdeError::internal(format!("cannot create window: {e}"))
             }
@@ -1504,6 +1504,13 @@ fn spawn_window_with(app: &AppHandle, project: Option<PathBuf>, files: Vec<PathB
     let title = title.map(|n| n.to_string_lossy().into_owned());
     let _ = open_launch_window(app, title, path_launch_of(project, files), false);
 }
+
+/// Readable error returned to the frontend when a new window fails because the WebView2
+/// browser disconnected: the user sees why new windows are unavailable and what recovers
+/// them, instead of the raw COM error. Lives here (not in the Windows-only recovery module)
+/// because the non-Windows build still compiles the reference site in `create_window_for`.
+pub(crate) const NEW_WINDOW_UNAVAILABLE_MESSAGE: &str = "New windows are unavailable because the Windows web engine (WebView2) has disconnected. \
+     Please restart OpenIDEA to restore it; existing windows may keep working until then.";
 
 fn open_launch_window(app: &AppHandle, title: Option<String>, launch: Launch, wait: bool) -> IdeResult<()> {
     if wait {
