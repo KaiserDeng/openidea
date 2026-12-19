@@ -181,6 +181,39 @@ public final class ComposeSession {
             String previewWrapperProvider,
             String parameterProvider,
             int parameterProviderIndex) {
+        return buildSyntheticXml(
+                fqcn,
+                method,
+                widthDp,
+                heightDp,
+                showBackground,
+                backgroundColor,
+                showSystemUi,
+                device,
+                previewWrapperProvider,
+                parameterProvider,
+                parameterProviderIndex,
+                false);
+    }
+
+    /**
+     * @param animationClock when {@code true} sets {@code tools:animationClockStartTime="0"} so
+     *     ComposeViewAdapter creates a {@code PreviewAnimationClock} and attaches
+     *     {@code animate*AsState}-style animations for Animation Preview.
+     */
+    public static String buildSyntheticXml(
+            String fqcn,
+            String method,
+            Integer widthDp,
+            Integer heightDp,
+            boolean showBackground,
+            String backgroundColor,
+            boolean showSystemUi,
+            String device,
+            String previewWrapperProvider,
+            String parameterProvider,
+            int parameterProviderIndex,
+            boolean animationClock) {
         String composableName = (fqcn != null && !fqcn.isEmpty()) ? (fqcn + "." + method) : method;
         String widthAttr = showSystemUi
                 ? "match_parent"
@@ -216,7 +249,11 @@ public final class ComposeSession {
                     .append(Math.max(0, parameterProviderIndex))
                     .append("\"\n");
         }
-        sb.append("    tools:composableName=\"").append(xmlEscape(composableName)).append("\" />\n");
+        sb.append("    tools:composableName=\"").append(xmlEscape(composableName)).append("\"");
+        if (animationClock) {
+            sb.append("\n    tools:animationClockStartTime=\"0\"");
+        }
+        sb.append(" />\n");
         return sb.toString();
     }
 

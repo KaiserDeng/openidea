@@ -27,6 +27,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.concurrent.Callable;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipFile;
 import javax.imageio.ImageIO;
@@ -64,6 +65,7 @@ public final class BridgeHost {
     private String applicationId = "com.example.preview";
     private RClassRegistry rClassRegistry;
     private ProjectClassLoader projectClassLoader;
+    private InteractiveLoop activeSession;
 
     public synchronized void configure(
             Path engineDir,
@@ -72,6 +74,7 @@ public final class BridgeHost {
             List<Path> assetDirs,
             List<Path> classpath,
             String applicationId) throws IOException {
+        stopInteractiveSession();
         if (!initialized) {
             initBridge(engineDir);
         }
@@ -504,6 +507,150 @@ public final class BridgeHost {
         }
     }
 
+    /**
+     * Starts a persistent Interactive / Animation session for a Jetpack Compose @Preview.
+     */
+    public synchronized InteractiveLoop startInteractiveSession(
+            String fqcn,
+            String method,
+            Integer widthDp,
+            Integer heightDp,
+            int densityDpi,
+            boolean night,
+            String locale,
+            float fontScale,
+            boolean showBackground,
+            String backgroundColor,
+            boolean showSystemUi,
+            String device,
+            String theme,
+            int apiLevel,
+            String previewWrapperProvider,
+            String parameterProvider,
+            int parameterProviderIndex,
+            boolean startHttpStream,
+            int requestedPort,
+            boolean startAutoPump,
+            boolean animationClock,
+            AnimationSupport.EventSink eventSink) throws Exception {
+        ensureConfigured();
+        stopInteractiveSession();
+
+        PreviewLayoutLog log = new PreviewLayoutLog();
+        if (!ComposeSession.isComposeViewAdapterAvailable(projectClassLoader)) {
+            throw new IllegalStateException(
+                    "MISSING_UI_TOOLING: androidx.compose.ui:ui-tooling is required to start an interactive Compose session.");
+        }
+
+        ComposeSession.DeviceSpecOverride specOverride = ComposeSession.parseDeviceSpec(device);
+        int effectiveDensity = densityDpi > 0
+                ? densityDpi
+                : (specOverride.densityDpi != null ? specOverride.densityDpi : 420);
+        Integer effectiveWidthDp = widthDp != null ? widthDp : specOverride.widthDp;
+        Integer effectiveHeightDp = heightDp != null ? heightDp : specOverride.heightDp;
+
+        int viewportWidthDp = effectiveWidthDp != null ? effectiveWidthDp : 411;
+        int viewportHeightDp = effectiveHeightDp != null ? effectiveHeightDp : 891;
+        int effectiveWidthPx = Math.max(1, Math.round(viewportWidthDp * effectiveDensity / 160f));
+        int effectiveHeightPx = Math.max(1, Math.round(viewportHeightDp * effectiveDensity / 160f));
+        int effectiveParamIndex = ComposeSession.validateParameterProvider(
+                projectClassLoader, parameterProvider, parameterProviderIndex, log);
+
+        String language = extractLanguage(locale);
+        FolderConfiguration folderConfig = ResourceSystem.createFolderConfiguration(
+                effectiveWidthPx, effectiveHeightPx, effectiveDensity, night, locale, apiLevel);
+        String effectiveTheme = (theme != null && !theme.isBlank())
+                ? theme
+                : (night ? "@android:style/Theme.Material.NoActionBar" : "@android:style/Theme.Material.Light.NoActionBar");
+        ResourceResolver resolver = resourceSystem.buildResolver(
+                aarResDirs, resDirs, folderConfig, effectiveTheme, language);
+        resolver.setLogger(log);
+
+        String syntheticXml = ComposeSession.buildSyntheticXml(
+                fqcn,
+                method,
+                effectiveWidthDp,
+                effectiveHeightDp,
+                showBackground,
+                backgroundColor,
+                showSystemUi,
+                device,
+                previewWrapperProvider,
+                parameterProvider,
+                effectiveParamIndex,
+                animationClock);
+        ILayoutPullParser parser = LayoutPullParser.fromXml(
+                syntheticXml, ResourceNamespace.RES_AUTO, "compose-interactive.xml");
+        SessionParams.RenderingMode mode =
+                ComposeSession.renderingMode(effectiveWidthDp, effectiveHeightDp, showSystemUi);
+
+        Density density = ResourceSystem.closestDensity(effectiveDensity);
+        HardwareConfig hw = new HardwareConfig(
+                effectiveWidthPx,
+                effectiveHeightPx,
+                density,
+                effectiveDensity,
+                effectiveDensity,
+                ScreenSize.NORMAL,
+                effectiveWidthPx > effectiveHeightPx ? ScreenOrientation.LANDSCAPE : ScreenOrientation.PORTRAIT,
+                ScreenRound.NOTROUND,
+                false);
+
+        PreviewLayoutlibCallback callback = new PreviewLayoutlibCallback(
+                bridge, projectClassLoader, rClassRegistry, log, applicationId);
+        int sdk = apiLevel > 0 ? apiLevel : 35;
+        SessionParams params = new SessionParams(
+                parser, mode, this, hw, resolver, callback, 24, sdk, log);
+        params.setAssetRepository(new AssetRepositoryImpl(assetDirs));
+        if (!showSystemUi) {
+            params.setForceNoDecor();
+        }
+        params.setFontScale(fontScale > 0 ? fontScale : 1.0f);
+        if (locale != null && !locale.isBlank()) {
+            params.setLocale(locale);
+        }
+        if (!showBackground && !showSystemUi) {
+            params.setTransparentBackground();
+        }
+        params.setFlag(RenderParamsFlags.FLAG_KEY_DISABLE_BITMAP_CACHING, Boolean.TRUE);
+
+        AnimationSupport animSupport = new AnimationSupport(eventSink);
+        FrameStreamServer frameServer = startHttpStream ? new FrameStreamServer(requestedPort) : null;
+
+        // layoutlib binds a RenderSession's view hierarchy to the thread that created it, so the
+        // session is created inside InteractiveLoop's own single render thread rather than here.
+        Callable<RenderSession> sessionFactory = () -> {
+            RenderSession created = bridge.createSession(params);
+            if (created == null) {
+                throw new IllegalStateException("Bridge.createSession returned null");
+            }
+            return created;
+        };
+        InteractiveLoop loop = new InteractiveLoop(sessionFactory, projectClassLoader, log, animSupport, frameServer);
+        try {
+            loop.start(startAutoPump);
+        } catch (Throwable t) {
+            loop.close();
+            throw t;
+        }
+        this.activeSession = loop;
+        return loop;
+    }
+
+    public synchronized InteractiveLoop getActiveSession() {
+        return activeSession;
+    }
+
+    public synchronized void stopInteractiveSession() {
+        if (activeSession != null) {
+            try {
+                activeSession.close();
+            } catch (Throwable ignored) {
+            }
+            activeSession = null;
+        }
+    }
+
     private void ensureConfigured() {
         if (!initialized) {
             throw new IllegalStateException("BridgeHost has not been configured");
@@ -520,6 +667,7 @@ public final class BridgeHost {
     }
 
     public synchronized void dispose() {
+        stopInteractiveSession();
         if (projectClassLoader != null) {
             try {
                 projectClassLoader.close();
