@@ -45,6 +45,7 @@ import { installValueEditorActions } from "./valueEditorActions";
 import { registerResultTabActions } from "./resultTabActions";
 import { colorVar, supportsExplain } from "./model";
 import { parseJetbrainsDataSources } from "./jetbrainsDataSources";
+import { offerProjectDataSources } from "./projectDataSources";
 import { DB_CONSOLES_ROOT, SQL_LANGUAGE } from "./sqlLanguage";
 import { TABLE_KIND, tableTitle, type TableRef } from "./tableInput";
 import { DIAGRAM_KIND, diagramTitle } from "./erDiagram";
@@ -57,6 +58,8 @@ import {
   DB_TOOL_WINDOW,
   consoleSource,
   consoleDecorations,
+  alternateRowColors,
+  setAlternateRowColors,
   inEditorResults,
   setInEditorResults,
   loadSources,
@@ -259,6 +262,7 @@ export function activate(): () => void {
     }),
     registerDatabaseWindow(),
     registerResultsDestination(),
+    offerProjectDataSources(),
     // Dropping column rows on an editor inserts their names at the drop position, one per caret.
     registerEditorDropHandler({
       accepts: (type) => type === DB_COLUMNS_DRAG,
@@ -537,6 +541,15 @@ export function activate(): () => void {
         keywords: ["inline", "results", "console", "grid"],
         toggled: () => inEditorResults(),
         run: () => setInEditorResults(!inEditorResults()),
+      },
+      {
+        id: "db.toggleAlternateRowColors",
+        title: "Alternate Row Colors",
+        description: "Shade every second row of data grids",
+        category: "Tools",
+        keywords: ["striped", "zebra", "rows", "grid"],
+        toggled: () => alternateRowColors(),
+        run: () => setAlternateRowColors(!alternateRowColors()),
       },
       {
         id: "db.executeScript",

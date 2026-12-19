@@ -26,6 +26,8 @@ export interface FileRef {
 }
 
 export interface ComposerDraft {
+  /** A removal lasts through this draft, then until the editor changes files. */
+  removedEditor?: { path: string; untilSend: boolean };
   targetProvider?: string;
   targetConfig?: AgentPrompt["targetConfig"];
   swarm?: boolean;
@@ -37,6 +39,7 @@ export interface ComposerDraft {
 }
 
 export const emptyDraft = (): ComposerDraft => ({
+  removedEditor: undefined,
   targetProvider: undefined,
   targetConfig: undefined,
   swarm: undefined,
@@ -710,6 +713,42 @@ export function isUncategorizedBooleanOption(o: AgentConfigOption): boolean {
 /** Cursor / ACP model parameters (`fast`, `context`, `contextTier`…), separate from the model id itself. */
 export function modelConfigOptions(config: readonly AgentConfigOption[]): AgentConfigOption[] {
   return config.filter(isModelConfig);
+}
+
+/** The model option of an agent that reported none. */
+export const UNREPORTED_MODEL: AgentConfigOption = {
+  id: "model",
+  name: "Model",
+  category: "model",
+  description: null,
+  current: null,
+  values: [],
+  via: "option",
+};
+
+/**
+ * Adds the model IDs typed in for the agent to the models it lists, or to an empty list when it
+ * reported none. `null`: the agent only takes the models it lists.
+ */
+export function withCustomModels(
+  config: readonly AgentConfigOption[],
+  models: readonly string[] | null,
+): readonly AgentConfigOption[] {
+  if (!models) return config;
+  const listed = config.some((o) => o.category === "model") ? config : [...config, UNREPORTED_MODEL];
+  return listed.map((o) =>
+    o.category === "model"
+      ? {
+          ...o,
+          values: [
+            ...o.values,
+            ...models
+              .filter((id) => !o.values.some((v) => v.value === id))
+              .map((id) => ({ value: id, name: id, description: null })),
+          ],
+        }
+      : o,
+  );
 }
 
 /** The settings shown in the composer, in toolbar order. */

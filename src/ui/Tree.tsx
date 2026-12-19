@@ -375,6 +375,9 @@ export function Tree<T>(props: TreeProps<T>) {
   };
   const [onlyMatches, setOnlyMatches] = useState(false);
   const filterMatches = speedSearchMode === "filter" || (speedSearchField && onlyMatches);
+  // Rows expanded while a filter shows only matches: their contents show in full.
+  const [opened, setOpened] = useState<ReadonlySet<string>>(() => new Set());
+  if (!query && opened.size) setOpened(new Set());
   const scrollRef = useRef<HTMLDivElement>(null);
   const localHandleRef = useRef<TreeHandle | null>(null);
   const baseId = useId();
@@ -427,8 +430,17 @@ export function Tree<T>(props: TreeProps<T>) {
       if (!matchMap.has(r.key)) return;
       for (let j = i; j >= 0 && !keep.has(j); j = allRows[j]!.parent) keep.add(j);
     });
+    if (opened.size) {
+      // Parents precede their children, so one pass reaches every row below an opened one.
+      const whole = new Set<number>();
+      allRows.forEach((r, i) => {
+        const inside = r.parent >= 0 && whole.has(r.parent);
+        if (inside) keep.add(i);
+        if (keep.has(i) && (inside || opened.has(r.key))) whole.add(i);
+      });
+    }
     return allRows.filter((_, i) => keep.has(i));
-  }, [allRows, matchMap, query, filterMatches]);
+  }, [allRows, matchMap, query, filterMatches, opened]);
 
   const byKey = useMemo(() => new Map(allRows.map((r) => [r.key, r])), [allRows]);
   const emptyState = !rows.length && !!empty && !query;
@@ -606,6 +618,12 @@ export function Tree<T>(props: TreeProps<T>) {
       }
     }
     if (!expandedControlled) setExpandedInner(next);
+    if (query && filterMatches && opened.has(row.key) !== open) {
+      const shown = new Set(opened);
+      if (open) shown.add(row.key);
+      else shown.delete(row.key);
+      setOpened(shown);
+    }
     props.onExpandedChange?.(next, row.node, open);
     if (open && getChildren(row.node) === undefined) void loadChildren?.(row.node);
   };
@@ -1134,7 +1152,7 @@ export function Tree<T>(props: TreeProps<T>) {
           {virtualizer.getVirtualItems().map((v) => {
             const row = rows[v.index]!;
             const pad = (extra = 0) => treeRowInset(row.depth, indent, props.maxRowInset, extra);
-            const style = { transform: `translateY(${v.start}px)`, height: v.size, paddingLeft: pad() };
+            const style = { top: v.start, height: v.size, paddingLeft: pad() };
             if (row.loading) {
               return (
                 <div

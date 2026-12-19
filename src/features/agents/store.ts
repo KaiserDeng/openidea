@@ -29,6 +29,7 @@ import type {
 } from "@/bindings";
 import { useChangesOptions } from "./changesOptions";
 import { auxiliaryWindow, windowLabel } from "@/platform/auxWindow";
+import { flashTaskbarForRequest } from "./taskbarFlash";
 import { routeToWindow, taskWindowDraft, taskWindowFocused, updateTaskWindowDraft } from "./taskWindowRouting";
 import { clearAgentTaskFontZoom, resetAllAgentFontZoom } from "./fontZoom";
 import { clearDismissedAssets } from "./sessionAssetsModel";
@@ -37,6 +38,7 @@ import { basename, useProject } from "@/platform/project";
 import { isRemoteWindow, projectLocation } from "@/platform/remote";
 import { defaultTaskProject } from "./project";
 import { call, commands, isTauri, nextRequestId } from "@/platform/ipc";
+import { editorContext } from "./composerContext";
 import { editorService, notifications, notifyTabTitlesChanged, toolWindowService } from "@/workbench/contributions";
 import { tx } from "@/platform/i18n";
 import { confirm, showError } from "@/workbench/messages";
@@ -53,6 +55,7 @@ import {
   referenceOf,
   TASK_ONLY_APPROVAL,
   toPrompt,
+  withCustomModels,
   type ComposerDraft,
   type FileRef,
 } from "./composerModel";
@@ -80,7 +83,7 @@ import {
   isBusy,
   isInterrupted,
   isWaitingForNetwork,
-  providerIcon,
+  providerLogo,
   sessionKey,
   updateEntryInPlace,
   upsertEntry,
@@ -116,6 +119,7 @@ import {
   type StashedPrompt,
 } from "./storePersistence";
 import { limitKey, sessionLocation, useAgents, type AgentsState } from "./storeState";
+import { moveTasksToGroup } from "./storeOrganize";
 
 export {
   HOME,
@@ -205,9 +209,35 @@ export function updateDraft(patch: Partial<Draft>) {
 export const providerDefaults = (provider: string | undefined): Record<string, string> =>
   (provider && useProject.getState().settings?.agents?.defaults?.[provider]) || {};
 
-/** The logo of agent `id`: a copy of a built-in agent shows the logo of the agent it copies. */
+const NO_MODELS: readonly string[] = [];
+
+/** The model IDs typed in for `provider`; `null` when it only takes the models it lists. */
+export const customModels = (
+  provider: AgentProvider | undefined,
+  settings = useProject.getState().settings,
+): readonly string[] | null =>
+  provider?.acceptsAnyModel ? (settings?.agents?.customModels?.[provider.id] ?? NO_MODELS) : null;
+
+export async function setCustomModels(provider: string, models: readonly string[]) {
+  const { [provider]: _, ...others } = useProject.getState().settings?.agents?.customModels ?? {};
+  const next = models.length ? { ...others, [provider]: models } : others;
+  useProject.setState({
+    settings: await call(commands.settingsSet("global", "agents.customModels", JSON.stringify(next))),
+  });
+}
+
+/** The logo of agent `id`, also one no longer in the list. */
 export const agentIcon = (id: string, providers: readonly AgentProvider[] = useAgents.getState().providers) =>
-  providerIcon(id, providers.find((p) => p.id === id)?.base);
+  providerLogo(providers.find((p) => p.id === id) ?? { id });
+
+/** The logo of the New Task page's selected agent, matching the toolbar New Task button. */
+export function draftAgentIcon(
+  providers: readonly AgentProvider[] = useAgents.getState().providers,
+  providerId: string = useAgents.getState().draft.provider,
+): string {
+  const selected = providers.find((p) => p.id === providerId) ?? providers[0];
+  return selected ? providerLogo(selected) : "toolwindow-agents";
+}
 
 /**
  * New Task settings use the authoritative catalog, retaining an explicitly selected
@@ -227,7 +257,7 @@ export function draftConfig(
     priorModel && choices[priorModel.id] !== undefined && !offered.some((o) => o.category === "model")
       ? [...offered, { ...priorModel, values: [] }]
       : offered;
-  const base = source.filter((o) => !isPerModelOption(o));
+  const base = withCustomModels(source, customModels(provider)).filter((o) => !isPerModelOption(o));
   const approvals = approvalDefaults(base, newTaskApprovals);
   const config = base.map((o) => {
     const explicit = choices[o.id];
@@ -294,6 +324,14 @@ export function setDraftOption(id: string, value: string) {
 
 export const composerDraft = (key: string) =>
   taskWindowDraft(key) ?? useAgents.getState().composers.get(key) ?? emptyDraft();
+
+/** Images exist only in memory (storage omits them), so reloading the page would lose them. */
+export function hasUnsentImages(): boolean {
+  const { composers, stashes, queuedEdits } = useAgents.getState();
+  const edits = [...queuedEdits.values()];
+  const drafts = [...composers.values(), ...stashes, ...edits.flatMap((edit) => [edit.stashed, edit.original.prompt])];
+  return drafts.some((draft) => !!draft?.images?.length);
+}
 
 export function updateComposer(key: string, patch: Partial<ComposerDraft>) {
   if (patch.text !== undefined || patch.images !== undefined) {
@@ -416,7 +454,7 @@ export function deleteStashedPrompt(stashId: string) {
 }
 
 /** An acknowledgement consumes only the submitted revision, in the same project connection. */
-function clearSubmittedComposer(key: string, submitted: ComposerDraft, started: number) {
+function clearSubmittedComposer(key: string, submitted: ComposerDraft, started: number, nextKey = key) {
   useAgents.setState((s) => {
     if (generation !== started) return s;
     const queuedEdit = s.queuedEdits.get(key);
@@ -427,6 +465,12 @@ function clearSubmittedComposer(key: string, submitted: ComposerDraft, started: 
     }
     const composers = new Map(s.composers);
     composers.set(key, queuedEdit?.stashed ?? emptyDraft());
+    if (submitted.removedEditor && !queuedEdit?.stashed && (nextKey === key || !composers.has(nextKey))) {
+      composers.set(nextKey, {
+        ...emptyDraft(),
+        removedEditor: { path: submitted.removedEditor.path, untilSend: false },
+      });
+    }
     saveComposerDraftsImmediate(composers);
     return { composers, queuedEdits };
   });
@@ -739,10 +783,12 @@ export async function connect(resume?: AbortSignal): Promise<void> {
   if (!resume && !keepDraft) restoreProjectDraft();
   clearChangeRefreshes();
   const channel = new Channel<AgentEvent>();
-  // Events can overtake a compressed snapshot while it is being decoded.
-  let pending: AgentEvent[] | null = resume || key ? [] : null;
+  // Events can overtake the snapshot reply; a compressed snapshot widens that window.
+  // Buffer every connect and replay after setState. Entry reloads stay resume-only.
+  let pending: AgentEvent[] | null = [];
+  let accepting = true;
   channel.onmessage = (e) => {
-    if (gen !== generation || resume?.aborted) return;
+    if (!accepting || gen !== generation || resume?.aborted) return;
     if (pending) pending.push(e);
     else onEvent(e);
   };
@@ -750,6 +796,9 @@ export async function connect(resume?: AbortSignal): Promise<void> {
   try {
     tasks = await subscribeTasks(channel);
   } catch (e) {
+    // The callback outlives this function. Drop the buffer so a failed subscribe cannot retain later events.
+    accepting = false;
+    pending = null;
     if (resume) throw e;
     if (gen === generation)
       useAgents.setState({
@@ -758,7 +807,11 @@ export async function connect(resume?: AbortSignal): Promise<void> {
       });
     return;
   }
-  if (gen !== generation || resume?.aborted) return;
+  if (gen !== generation || resume?.aborted) {
+    accepting = false;
+    pending = null;
+    return;
+  }
   const root = useProject.getState().project?.root;
   const location = key ?? projectLocation(root);
   // Only the main desktop window has a project-local list to seed the host.
@@ -1107,6 +1160,7 @@ function leaveWorkspace() {
     lastComposer: HOME,
     lastTask: null,
     homeOpen: false,
+    homeGroup: null,
     docked: null,
     focus: null,
   });
@@ -1149,6 +1203,7 @@ export function disconnect() {
     docked: null,
     lastTask: null,
     homeOpen: false,
+    homeGroup: null,
     external: [],
     externalError: null,
     importOpen: false,
@@ -1220,7 +1275,12 @@ function onEvent(e: AgentEvent) {
       tasks.delete(e.id);
       const composers = new Map(s.composers);
       composers.delete(e.id);
+      // The comparison's shared composer can't be reopened once its last attempt is gone.
+      const batch = s.tasks.get(e.id)?.batch?.id;
+      const gone = batch && ![...tasks.values()].some((t) => t.batch?.id === batch) ? [compareKey(batch)] : [];
+      for (const key of gone) composers.delete(key);
       saveComposerDraftsImmediate(composers);
+      announceRemoved([e.id, ...gone]);
       const queuedEdits = new Map(s.queuedEdits);
       queuedEdits.delete(e.id);
       const unread = new Set(s.unread);
@@ -1315,6 +1375,7 @@ function notifyAttention(taskId: string, reason: "finished" | "input" | "failed"
   // The project window remains responsible for task notifications.
   if (auxiliaryWindow() || useActiveWorkspace.getState().current) return;
   if (viewing(taskId) || useAgents.getState().quietTasks.has(taskId)) return;
+  if (reason === "input") flashTaskbarForRequest();
   const { tasks, providers } = useAgents.getState();
   const task = tasks.get(taskId);
   const title = task?.title ?? "Agent";
@@ -1602,6 +1663,7 @@ export async function refreshProviders() {
   const root = useProject.getState().project?.root;
   const providers = await call(commands.agentProviders()).catch(() => null);
   if (!providers || gen !== generation || root !== useProject.getState().project?.root) return;
+  const before = useAgents.getState().providers;
   useAgents.setState((s) => {
     const modelCatalogs = new Map(s.modelCatalogs);
     const modelRequestTargets = new Map(s.modelRequestTargets);
@@ -1615,6 +1677,9 @@ export async function refreshProviders() {
     }
     return { providers, modelCatalogs, modelRequestTargets };
   });
+  // Session tabs show their agent's logo.
+  if ([...before, ...providers].some(({ id }) => agentIcon(id, before) !== agentIcon(id, providers)))
+    notifyTabTitlesChanged();
 }
 
 export const NO_COMMANDS: readonly AgentCommand[] = [];
@@ -1743,7 +1808,7 @@ export function setSessionLocation(location: SessionLocation) {
   // The docked task itself reopens in the new location unless the New Task page takes its place.
   if (previousDocked && (home || previousDocked !== task)) releaseClosedTaskCache(previousDocked);
   if (home) {
-    openHome();
+    openHome(undefined, s.homeGroup?.id);
   } else if (task) {
     openTask(task);
   } else if (location === "toolWindow") {
@@ -1793,11 +1858,11 @@ export async function closeAndNewTask() {
   openHome();
 }
 
-/** Opens the New Task page; `prompt` pre-fills it. */
-export function openHome(prompt?: string) {
-  if (routeToWindow(null, prompt)) return;
+/** Opens the New Task page; `prompt` pre-fills it, and its task starts in the user's `group`. */
+export function openHome(prompt?: string, group?: string) {
+  if (routeToWindow(null, prompt, group)) return;
   const project = useProject.getState().project;
-  useAgents.setState({ lastComposer: HOME });
+  useAgents.setState({ lastComposer: HOME, homeGroup: group ? { id: group } : null });
   if (project?.workspace) {
     const previous = useAgents.getState().draft.projectRoot;
     const projectRoot = defaultTaskProject(project, editorService().activePath(), previous);
@@ -1813,6 +1878,24 @@ export function openHome(prompt?: string) {
     return;
   }
   void editorService().openInput({ kind: HOME_KIND, key: HOME_KEY, data: {} }, { focus: true });
+}
+
+/** Shows the New Task page to add to its message: unlike a new task, an open one keeps its group. */
+function showHome() {
+  const { homeGroup, homeOpen } = useAgents.getState();
+  const open =
+    homeOpen ||
+    editorService()
+      .openTabs?.()
+      .some((tab) => tab.input.kind === HOME_KIND);
+  openHome(undefined, open ? homeGroup?.id : undefined);
+}
+
+/** Puts what the New Task page just started in the group it was opened from. */
+function joinHomeGroup(group: { id: string } | null, tasks: string[]) {
+  if (!group) return;
+  moveTasksToGroup(tasks, group.id);
+  useAgents.setState((s) => (s.homeGroup === group ? { homeGroup: null } : {}));
 }
 
 function sessionChoices(options: AgentConfigOption[], serviceTier?: string): AgentConfigChoice[] {
@@ -1833,6 +1916,7 @@ export async function startTask(
   const composer = composerDraft(HOME);
   if (!canSend(composer)) return;
   const started = generation;
+  const group = useAgents.getState().homeGroup;
   const command = shellCommand(composer);
   // The agent the composer shows: a draft naming a removed agent falls back to the first one.
   const provider = selectedProvider();
@@ -1863,7 +1947,7 @@ export async function startTask(
     const task = await call(
       commands.agentCreate({
         projectRoot,
-        prompt: promptOf(HOME, sent),
+        prompt: outgoingPrompt(HOME, sent),
         provider: providerId,
         config,
         isolation,
@@ -1882,10 +1966,11 @@ export async function startTask(
     useAgents.setState((s) => ({
       tasks: s.tasks.has(task.id) ? s.tasks : new Map(s.tasks).set(task.id, task),
     }));
+    joinHomeGroup(group, [task.id]);
     // Each swarm is chosen on purpose: it costs several agents' usage.
     updateDraft({ projectRoot, worktreePath: null, swarm: false });
     remember(composer.text.trim());
-    clearSubmittedComposer(HOME, composer, started);
+    clearSubmittedComposer(HOME, composer, started, task.id);
     const closed = await editorService().closeInput?.(HOME_KEY);
     if (generation === started && closed !== false) openTask(task.id);
     if (command !== null && generation === started)
@@ -1975,6 +2060,7 @@ export async function startCompareTasks(
   const composer = composerDraft(HOME);
   if (!canSend(composer)) return;
   const started = generation;
+  const group = useAgents.getState().homeGroup;
   const command = shellCommand(composer);
 
   const builtTargets: NewAgentBatchTarget[] = [];
@@ -1991,7 +2077,7 @@ export async function startCompareTasks(
     const created = await call(
       commands.agentCreateBatch({
         projectRoot,
-        prompt: promptOf(HOME, composer),
+        prompt: outgoingPrompt(HOME, composer),
         isolation,
         base: isolation === "worktree" ? draft.base : null,
         targets: builtTargets,
@@ -2007,9 +2093,18 @@ export async function startCompareTasks(
       }
       return { tasks: next };
     });
+    joinHomeGroup(
+      group,
+      created.tasks.map((t) => t.id),
+    );
     updateDraft({ projectRoot, worktreePath: null });
     remember(composer.text.trim());
-    clearSubmittedComposer(HOME, composer, started);
+    clearSubmittedComposer(
+      HOME,
+      composer,
+      started,
+      created.tasks.length > 1 || builtJudge ? compareKey(created.batchId) : created.tasks[0]?.id,
+    );
     if (created.failures.length > 0) {
       notifications().notify({
         level: "warning",
@@ -2047,7 +2142,7 @@ export async function sendComparisonPrompt(
   const composer = composerDraft(composerKey);
   if (!canSend(composer)) return;
   const started = generation;
-  const prompt = toPrompt(composer);
+  const prompt = outgoingPrompt(composerKey, composer);
   const clearPreviews = taskIds.map((id) => previewSubmittedPrompt(id, prompt));
   const results = await Promise.allSettled(taskIds.map((id) => call(commands.agentPrompt(id, prompt, now))));
   const failures: string[] = [];
@@ -2226,6 +2321,12 @@ export function replySettings(task: AgentTask, composer: ComposerDraft) {
   return { target, recipient, handoff, choices };
 }
 
+function outgoingPrompt(key: string, draft: ComposerDraft): AgentPrompt {
+  const prompt = promptOf(key, draft);
+  const editor = editorContext(key);
+  return editor ? { ...prompt, editor } : prompt;
+}
+
 /** The prompt of composer `key`. */
 export function promptOf(key: string, composer: ComposerDraft): AgentPrompt {
   const prompt = toPrompt(composer);
@@ -2252,6 +2353,32 @@ function remember(text: string) {
 export function trackPromptHistory(): () => void {
   const onStorage = (e: StorageEvent) => {
     if (e.key === draftStorageKey(HISTORY_KEY)) useAgents.setState({ history: load<string[]>(e.key, []) });
+  };
+  window.addEventListener("storage", onStorage);
+  return () => window.removeEventListener("storage", onStorage);
+}
+
+/** Written when a task is deleted, so a window showing another project drops that task's drafts too. */
+const REMOVED_KEY = "openidea.agents.removed.v1";
+
+function announceRemoved(keys: string[]) {
+  try {
+    localStorage.setItem(REMOVED_KEY, JSON.stringify({ keys, at: Date.now() }));
+  } catch {
+    // Storage unavailable: other windows keep the drafts until they reload.
+  }
+}
+
+/** Drops the drafts of tasks another window deleted; their ids are unique across projects. */
+export function trackRemovedElsewhere(): () => void {
+  const onStorage = (e: StorageEvent) => {
+    if (e.key !== REMOVED_KEY || !e.newValue) return;
+    const { keys } = JSON.parse(e.newValue) as { keys: string[] };
+    const owned = (key: string) => keys.some((k) => key === k || key.startsWith(`edit:${k}:`));
+    useAgents.setState((s) => {
+      if (![...s.composers.keys()].some(owned)) return s;
+      return { composers: new Map([...s.composers].filter(([key]) => !owned(key))) };
+    });
   };
   window.addEventListener("storage", onStorage);
   return () => window.removeEventListener("storage", onStorage);
@@ -2502,7 +2629,7 @@ export async function sendMessage(task: string, now: boolean): Promise<void> {
       ? { ...composer, text: typedSwarm, swarm: swarm || undefined }
       : { ...composer, swarm: swarm || undefined };
   if (typedSwarm !== null && !canSend(sent)) return;
-  const prompt = promptOf(task, sent);
+  const prompt = outgoingPrompt(task, sent);
   const clearPreview = previewSubmittedPrompt(task, prompt);
   const taken = takeSubmittedComposer(task, composer);
   try {
@@ -2837,6 +2964,42 @@ export function addReferences(targets: readonly ReferenceTarget[]): number {
   );
 }
 
+/** Whether `path` can be an `@` reference: inside the task's folder or one of this window's projects. */
+export function canReference(path: string): boolean {
+  const { roots } = composerReferenceContext();
+  return !!roots.root && !!referenceOf(roots, path);
+}
+
+/**
+ * Adds code from a file no `@` reference reaches (a library's source, the standard library) to
+ * the agent message typed last, as a fenced block under its `path:from-to`.
+ */
+export function addSnippet(path: string, lines: { from: number; to: number }, code: string): void {
+  const longest = Math.max(0, ...(code.match(/`+/g) ?? []).map((run) => run.length));
+  const fence = "`".repeat(Math.max(3, longest + 1));
+  const where = lines.from === lines.to ? `${lines.from}` : `${lines.from}-${lines.to}`;
+  appendToComposer(() => `${path}:${where}\n${fence}\n${code.replace(/\n$/, "")}\n${fence}`);
+}
+
+/**
+ * Attaches a whole file no `@` reference reaches to the agent message typed last, as dropping
+ * it on the message does. A remote window can't attach a desktop file: it shows a notice.
+ */
+export function attachOutsideFile(path: string): boolean {
+  if (isRemoteWindow()) {
+    notifications().notify({ level: "info", title: tx("Only files of this window's projects can be referenced") });
+    return false;
+  }
+  const { key, task } = composerReferenceContext();
+  const current = composerDraft(key);
+  if (!current.files.some((f) => f.path === path))
+    updateComposer(key, { files: [...current.files, { path, rel: basename(path), attached: true }] });
+  if (task) openTask(task.id);
+  else showHome();
+  focusComposer(key);
+  return true;
+}
+
 /**
  * Appends text to the agent message typed last (a task's or New Task's) and opens it; nothing is
  * sent. `compose` gets the `@` mentions of `targets` (those inside this window's projects, which
@@ -2865,7 +3028,7 @@ export function appendToComposer(
     // Every reference is already in the message: show it rather than doing nothing.
     if (!files.length) return 0;
     if (task) openTask(task.id);
-    else openHome();
+    else showHome();
     focusComposer(key);
     return files.length;
   }
@@ -2882,7 +3045,7 @@ export function appendToComposer(
   );
   updateComposer(key, { text, files: [...current.files, ...added] });
   if (task) openTask(task.id);
-  else openHome();
+  else showHome();
   // The caret goes to the end of the message, ready to type, as after Add to Chat in other agents.
   focusComposer(key);
   return files.length;

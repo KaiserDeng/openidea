@@ -1,12 +1,16 @@
 import {
+  useCallback,
   useEffect,
   useId,
+  useLayoutEffect,
   useMemo,
+  useRef,
   useState,
   useSyncExternalStore,
   type KeyboardEvent,
   type MouseEvent,
   type ReactNode,
+  type RefObject,
 } from "react";
 import clsx from "clsx";
 import { formatTimestamp } from "@/platform/dateFormat";
@@ -28,9 +32,10 @@ import {
   useSheetNav,
   type MenuItem,
 } from "@/ui";
+import { openLayer } from "@/ui/popupState";
 import { ProjectBadge, RemoteKindTag } from "@/workbench/ProjectBadge";
 import mobile from "@/workbench/mobile/MobileShell.module.css";
-import type { PhoneHost, Workspace } from "@/platform/phoneWorkspace";
+import { hostLabels, isPairedDesktop, type PhoneHost, type Workspace } from "@/platform/phoneWorkspace";
 import gate from "./PhoneGate.module.css";
 import styles from "./WorkspaceViews.module.css";
 
@@ -61,22 +66,7 @@ function useOnline() {
   return useSyncExternalStore(subscribeOnline, () => navigator.onLine);
 }
 
-/** Compute the suffix before filtering, so narrowing a search never changes a peer's label. */
-export function hostLabels(hosts: readonly Pick<PhoneHost, "name" | "id">[]) {
-  const names = new Map(hosts.map((h) => [h.id, h.name]));
-  const labels = new Map<string, string>();
-  for (const [id, name] of names) {
-    const others = [...names].filter(([key, label]) => key !== id && label === name);
-    const short = id.slice(0, 8);
-    const suffix = !others.some(([key]) => key.startsWith(short))
-      ? short
-      : others.every(([key]) => !key.endsWith(id.slice(-8)))
-        ? `…${id.slice(-8)}`
-        : id;
-    labels.set(id, others.length ? `${name} · ${suffix}` : name);
-  }
-  return labels;
-}
+export { hostLabels };
 
 export function locationOf(w: Workspace, labels?: ReadonlyMap<string, string>, name = w.hostName) {
   const first = labels?.get(w.hostId) ?? w.via ?? name;
@@ -305,6 +295,11 @@ export function badgeLocation(w: Workspace) {
       );
 }
 
+/** First-hop transport when a workspace is bridged through a paired computer (`via`, always P2P/iroh). */
+export function badgeVia(w: Workspace): RemoteTarget["kind"] | undefined {
+  return w.via && parseRemoteLocation(w.path) ? "iroh" : undefined;
+}
+
 function ProjectButton({
   workspace: w,
   onOpen,
@@ -313,13 +308,21 @@ function ProjectButton({
   detail,
   location = locationOf(w),
   routeLabel = workspaceLabel(w),
+  routeTag,
   showPath = false,
   mode = "home",
   marker,
   id,
-}: RowProps & { location?: string; mode?: "home" | "host" | "picker"; marker?: string; id?: string }) {
+}: RowProps & {
+  location?: string;
+  routeTag?: string;
+  mode?: "home" | "host" | "picker";
+  marker?: string;
+  id?: string;
+}) {
   const t = useTx();
   const kind = transportOf(w);
+  const viaTransport = badgeVia(w);
   const path = `${location}:${w.displayPath}`;
   const status = w.missing ? t("Unavailable") : detail;
   const branch = mode === "picker" || w.via ? null : w.branch;
@@ -336,15 +339,41 @@ function ProjectButton({
       disabled={disabled || w.missing}
       onClick={onOpen}
     >
-      <ProjectBadge name={w.name} path={badgeLocation(w)} className={mode === "home" ? styles.avatar : undefined} />
+      <ProjectBadge name={w.name} path={badgeLocation(w)} viaTransport={viaTransport} className={styles.avatar} />
       <span className={styles.text}>
         <span className={styles.line}>
-          <span className={styles.projectName} title={w.name}>
-            {w.name}
-          </span>
+          {mode === "host" ? (
+            <>
+              <span className={styles.projectTitle}>
+                <span className={styles.projectName} title={w.name}>
+                  {w.name}
+                </span>
+                {w.pinned && <Icon name="pin" size={12} className={styles.pinIcon} />}
+              </span>
+              {routeTag && (
+                <span className={styles.routeTag} title={routeTag}>
+                  {viaTransport && (
+                    <span className={styles.hopIcon} data-remote-hop="" aria-hidden="true">
+                      <Icon name="remote-hop" size={12} />
+                    </span>
+                  )}
+                  <span className={styles.ellipsis}>{routeTag}</span>
+                </span>
+              )}
+            </>
+          ) : (
+            <span className={styles.projectName} title={w.name}>
+              {w.name}
+            </span>
+          )}
         </span>
-        {(mode !== "host" || w.via) && (
+        {mode !== "host" && (
           <span className={styles.location} title={routeLabel}>
+            {viaTransport && (
+              <span className={styles.hopIcon} data-remote-hop="" aria-hidden="true">
+                <Icon name="remote-hop" size={12} />
+              </span>
+            )}
             <span className={styles.ellipsis}>{routeLabel}</span>
           </span>
         )}
@@ -377,12 +406,13 @@ function ProjectButton({
   );
 }
 
-export function ProjectRow(props: RowProps & { location?: string; nested?: boolean }) {
+export function ProjectRow(props: RowProps & { location?: string; nested?: boolean; direct?: boolean }) {
   const {
     workspace: w,
     selected,
     disabled,
     nested,
+    direct,
     location = locationOf(w),
     onClose,
     onPin,
@@ -391,13 +421,20 @@ export function ProjectRow(props: RowProps & { location?: string; nested?: boole
   } = props;
   const t = useTx();
   const id = useId();
+  const routeTag = nested
+    ? w.via
+      ? (props.routeLabel ?? workspaceLabel(w))
+      : direct
+        ? t("Direct")
+        : t("Local")
+    : undefined;
   const items: MenuItem[] = [];
   if (onPin) items.push({ label: w.pinned ? "Unpin" : "Pin", icon: "pin", run: onPin });
   if (onAllow && directCandidate(w)) items.push({ label: t`Connect without ${w.via}`, icon: "p2p", run: onAllow });
   if (onRemove) items.push({ label: "Remove from Recent Projects", icon: "close", danger: true, run: onRemove });
   return (
     <div className={clsx(styles.row, selected && styles.selected)}>
-      <ProjectButton {...props} id={id} mode={nested ? "host" : "home"} />
+      <ProjectButton {...props} id={id} routeTag={routeTag} mode={nested ? "host" : "home"} />
       {(onClose || items.length > 0) && (
         <div className={styles.rowActions}>
           {onClose && (
@@ -542,7 +579,7 @@ function HostDetails({
         </div>
         <div className={styles.buttons}>
           <Button variant="ghost" className={styles.forget} onClick={() => actions.onForget(host)}>
-            Forget on This Phone…
+            Delete Connection…
           </Button>
           <Button type="submit" variant="primary" disabled={!name.trim() || name.trim() === host.name}>
             Save
@@ -553,68 +590,219 @@ function HostDetails({
   );
 }
 
+const INLINE_PROJECT_LIMIT = 5;
+
 function HostGroup({
   host,
   labels,
   projects,
+  allProjects,
+  query,
+  stuck,
+  listRef,
+  onAnchorScroll,
+  onSyncStuck,
   lastUsed,
   online,
+  revealed,
+  onReveal,
   actions,
 }: {
   host: PhoneHost;
   labels: ReadonlyMap<string, string>;
   projects: readonly Workspace[];
+  allProjects: readonly Workspace[];
+  query: string;
+  stuck: boolean;
+  listRef: RefObject<HTMLDivElement | null>;
+  onAnchorScroll: (top: number) => void;
+  onSyncStuck: () => void;
   lastUsed: boolean;
   online: boolean;
+  revealed: boolean;
+  onReveal: (id?: string) => void;
   actions: HomeProps;
 }) {
   const t = useTx();
   const [details, setDetails] = useState(false);
+  const [collapsed, setCollapsed] = useState(false);
+  const [searchFold, setSearchFold] = useState<{ query: string; collapsed: boolean }>();
+  const [showAll, setShowAll] = useState(false);
+  const itemRef = useRef<HTMLDivElement>(null);
+  const pendingScrollTop = useRef<number | null>(null);
+  const slider = useRef<HTMLDivElement>(null);
+  const trigger = useRef<HTMLButtonElement>(null);
+  const searching = query.length > 0;
   const label = labels.get(host.id)!;
+  const names = useMemo(() => projectLabels(allProjects, labels), [allProjects, labels]);
   const status = connection(host, online);
   const tone = !online || !host.connected ? "neutral" : host.relayed ? "warning" : "success";
+  const hasProjects = projects.length > 0;
+  const isCollapsed = searching ? (searchFold?.query === query ? searchFold.collapsed : false) : collapsed;
+  const expanded = hasProjects && !isCollapsed;
+  const ordered = useMemo(
+    () => [...projects].sort((a, b) => Number(b.pinned) - Number(a.pinned) || Number(b.open) - Number(a.open)),
+    [projects],
+  );
+  const priority = ordered.filter((w) => w.pinned || w.open).length;
+  const limit = Math.max(INLINE_PROJECT_LIMIT, priority);
+  const shown = searching || showAll || ordered.length <= limit ? ordered : ordered.slice(0, limit);
+  const remaining = ordered.length - shown.length;
+  const allowDirect = online && isPairedDesktop(host);
+
+  useLayoutEffect(() => {
+    if (!expanded && pendingScrollTop.current !== null) {
+      onAnchorScroll(pendingScrollTop.current);
+      pendingScrollTop.current = null;
+    }
+    onSyncStuck();
+  }, [expanded, shown.length, onAnchorScroll, onSyncStuck]);
+
+  const toggle = () => {
+    const nextCollapsed = !isCollapsed;
+    const list = listRef.current;
+    if (nextCollapsed && list && itemRef.current) {
+      const delta = itemRef.current.getBoundingClientRect().top - list.getBoundingClientRect().top;
+      if (delta < 0) {
+        pendingScrollTop.current = Math.max(0, list.scrollTop + delta);
+      }
+    }
+    if (searching) setSearchFold({ query, collapsed: nextCollapsed });
+    else setCollapsed(nextCollapsed);
+  };
+
+  useEffect(() => {
+    const row = slider.current;
+    if (!revealed || !row) return;
+    const close = () => onReveal();
+    const outside = (event: Event) => {
+      if (event.target instanceof Node && !row.contains(event.target)) close();
+    };
+    const layer = openLayer(() => row, close, close);
+    document.addEventListener("pointerdown", outside, true);
+    document.addEventListener("focusin", outside, true);
+    return () => {
+      document.removeEventListener("pointerdown", outside, true);
+      document.removeEventListener("focusin", outside, true);
+      layer.release();
+      row.scrollLeft = 0;
+    };
+  }, [revealed, onReveal]);
+  const hostAction = hasProjects
+    ? expanded
+      ? t`Collapse projects on ${label}`
+      : t`Expand projects on ${label}`
+    : host.connected && online
+      ? t`Projects on ${label}`
+      : t`Connect to ${label}`;
   return (
-    <div className={styles.group}>
-      <div className={styles.row}>
+    <div ref={itemRef} className={styles.hostItem} data-host-sticky={expanded ? host.id : undefined}>
+      <div className={styles.stickySentinel} aria-hidden="true" />
+      <div
+        ref={slider}
+        className={clsx(styles.group, expanded && styles.stickyHost)}
+        data-stuck={expanded && stuck ? "" : undefined}
+        data-revealed={revealed || undefined}
+        onScroll={(e) => {
+          const open = e.currentTarget.scrollLeft > 0;
+          if (open !== revealed) onReveal(open ? host.id : undefined);
+        }}
+      >
+        <div className={styles.row}>
+          <button
+            ref={trigger}
+            type="button"
+            className={styles.host}
+            data-workspace-row=""
+            aria-expanded={hasProjects ? expanded : undefined}
+            aria-label={hostAction}
+            onClick={() => (revealed ? onReveal() : hasProjects ? toggle() : actions.onConnect(host))}
+          >
+            {hasProjects && (
+              <span className={styles.toggle} aria-hidden="true">
+                <Icon
+                  name="chevron-right"
+                  size={16}
+                  className={clsx(styles.chevron, expanded && styles.chevronExpanded)}
+                />
+              </span>
+            )}
+            <span className={styles.text}>
+              <span className={styles.line}>
+                <span className={clsx(styles.ellipsis, label !== host.name && styles.suffixed)} title={label}>
+                  <bdi>{label}</bdi>
+                </span>
+              </span>
+              <span className={styles.meta}>
+                <span aria-hidden="true">
+                  <Badge dot tone={tone}>
+                    {status}
+                  </Badge>
+                </span>
+                <span className={styles.ellipsis}>
+                  {[transportName(host.transport), status, lastUsed && t("Last used")].filter(Boolean).join(" · ")}
+                </span>
+              </span>
+            </span>
+            {hasProjects ? (
+              <span className={styles.count} aria-hidden="true">
+                {projects.length}
+              </span>
+            ) : (
+              <Icon name="chevron-right" size={16} className={styles.disclosure} />
+            )}
+          </button>
+          <IconButton
+            className={styles.moreButton}
+            icon="more"
+            iconSize={18}
+            title={t`Host details for ${label}`}
+            aria-haspopup="dialog"
+            onClick={() => setDetails(true)}
+          />
+        </div>
         <button
           type="button"
-          className={styles.host}
-          data-workspace-row=""
-          aria-label={host.connected && online ? t`Projects on ${label}` : t`Connect to ${label}`}
-          onClick={() => actions.onConnect(host)}
-        >
-          <span className={styles.text}>
-            <span className={styles.line}>
-              <span className={styles.ellipsis} title={label}>
-                {label}
-              </span>
-            </span>
-            <span className={styles.meta}>
-              <span aria-hidden="true">
-                <Badge dot tone={tone}>
-                  {status}
-                </Badge>
-              </span>
-              <span className={styles.ellipsis}>
-                {[transportName(host.transport), status, lastUsed && t("Last used")].filter(Boolean).join(" · ")}
-              </span>
-            </span>
-          </span>
-          <Icon name="chevron-right" size={16} className={styles.disclosure} />
-        </button>
-        <IconButton
-          icon="more"
-          iconSize={18}
-          title={t`Host details for ${label}`}
+          className={styles.deleteConnection}
+          aria-label={t`Delete connection to ${label}`}
           aria-haspopup="dialog"
-          onClick={() => setDetails(true)}
-        />
+          aria-hidden={!revealed}
+          disabled={!revealed}
+          onClick={() => {
+            trigger.current?.focus({ preventScroll: true });
+            actions.onForget(host);
+          }}
+        >
+          <T>Delete</T>
+        </button>
       </div>
+      {expanded && (
+        <div className={styles.children}>
+          {shown.map((w) => (
+            <ProjectRow
+              key={w.key}
+              workspace={w}
+              nested
+              direct={host.host}
+              {...names.row(w)}
+              onOpen={() => actions.onOpen(w)}
+              onPin={() => actions.onPin(w)}
+              onRemove={() => actions.onRemove(w)}
+              onAllow={allowDirect ? () => actions.onAllow(w) : undefined}
+            />
+          ))}
+          {remaining > 0 && (
+            <Button variant="ghost" className={styles.moreProjects} onClick={() => setShowAll(true)}>
+              {t`Show ${remaining} more`}
+            </Button>
+          )}
+        </div>
+      )}
       {details && (
         <HostDetails
           host={host}
           label={label}
-          projects={projects}
+          projects={allProjects}
           online={online}
           actions={actions}
           onDismiss={() => setDetails(false)}
@@ -629,25 +817,54 @@ function Hosts(actions: HomeProps) {
   const t = useTx();
   const [query, setQuery] = useState("");
   const [servers, setServers] = useState<boolean>();
+  const [revealed, setRevealed] = useState<string>();
+  const [stuckId, setStuckId] = useState<string | null>(null);
+  const listRef = useRef<HTMLDivElement>(null);
+  const syncStuck = useCallback(() => {
+    const list = listRef.current;
+    if (!list) return;
+    const listTop = list.getBoundingClientRect().top;
+    let next: string | null = null;
+    for (const item of list.querySelectorAll<HTMLElement>("[data-host-sticky]")) {
+      const sentinel = item.firstElementChild as HTMLElement | null;
+      const top = sentinel ? sentinel.getBoundingClientRect().top : item.getBoundingClientRect().top;
+      const bottom = item.getBoundingClientRect().bottom;
+      if (top < listTop - 0.5 && bottom > listTop + 0.5) {
+        next = item.dataset.hostSticky ?? null;
+        break;
+      }
+    }
+    setStuckId((prev) => (prev === next ? prev : next));
+  }, []);
+  const anchorScroll = useCallback((top: number) => {
+    if (listRef.current) listRef.current.scrollTop = top;
+  }, []);
   const online = useOnline();
   const labels = hostLabels(hosts);
+  const projectNames = useMemo(() => projectLabels(workspaces, labels), [workspaces, labels]);
   const groups = [
     { server: false, label: t("Paired Computers") },
     { server: true, label: t("Direct Connections") },
   ];
   const hasDesktops = hosts.some((h) => !h.host);
   const hasServers = hosts.some((h) => h.host);
-  const showSearch = hosts.length > 2 || query.length > 0;
-  const visible = hosts.filter(
-    (h) =>
-      (servers === undefined || h.host === servers) &&
-      labels.get(h.id)!.toLowerCase().includes(query.trim().toLowerCase()),
-  );
+  const showSearch = hosts.length > 2 || workspaces.length > 4 || query.length > 0;
+  const showFilter = showSearch && hasDesktops && hasServers;
+  const trimmed = query.trim().toLowerCase();
+  const searching = trimmed.length > 0;
+  const visible = hosts.flatMap((h) => {
+    if (showFilter && servers !== undefined && h.host !== servers) return [];
+    const allProjects = workspaces.filter((w) => w.hostId === h.id);
+    const hostMatches = !searching || labels.get(h.id)!.toLowerCase().includes(trimmed);
+    const matchingProjects = hostMatches ? allProjects : allProjects.filter((w) => projectNames.matches(w, query));
+    if (!hostMatches && !matchingProjects.length) return [];
+    return [{ host: h, allProjects, projects: matchingProjects }];
+  });
   return (
     <div className={styles.page} onKeyDown={navigateRows}>
       {showSearch && (
-        <Search label="Search hosts" query={query} setQuery={setQuery}>
-          {hasDesktops && hasServers && (
+        <Search label="Search projects or hosts" query={query} setQuery={setQuery}>
+          {showFilter && (
             <WorkspaceActions
               title={t("Filter hosts")}
               icon="filter"
@@ -661,21 +878,36 @@ function Hosts(actions: HomeProps) {
           )}
         </Search>
       )}
-      <div className={styles.list}>
+      <div
+        ref={listRef}
+        className={styles.list}
+        onScroll={() => {
+          setRevealed(undefined);
+          syncStuck();
+        }}
+      >
         {groups.map(({ server, label }) => {
-          const group = visible.filter((h) => h.host === server);
+          const group = visible.filter((item) => item.host.host === server);
           return (
             group.length > 0 && (
               <section key={label} className={styles.hostSection}>
                 <h2 className={styles.section}>{label}</h2>
-                {group.map((host) => (
+                {group.map(({ host, allProjects, projects }) => (
                   <HostGroup
                     key={host.id}
                     labels={labels}
                     host={host}
-                    projects={workspaces.filter((w) => w.hostId === host.id)}
+                    projects={projects}
+                    allProjects={allProjects}
+                    query={trimmed}
+                    stuck={stuckId === host.id}
+                    listRef={listRef}
+                    onAnchorScroll={anchorScroll}
+                    onSyncStuck={syncStuck}
                     lastUsed={!workspaces.length && host === hosts.find((h) => !h.host)}
                     online={online}
+                    revealed={revealed === host.id}
+                    onReveal={setRevealed}
                     actions={actions}
                   />
                 ))}
@@ -683,7 +915,7 @@ function Hosts(actions: HomeProps) {
             )
           );
         })}
-        {!visible.length && <EmptyState title="No matching hosts" />}
+        {!visible.length && <EmptyState title="No matching connections" />}
       </div>
     </div>
   );
@@ -695,12 +927,10 @@ export function WorkspaceHome(props: HomeProps) {
     <div className={styles.home}>
       <header className={clsx(mobile.appBar, styles.brand)}>
         <h1 className={gate.wordmark}>
-          <Icon name="openidea-mark" size={24} />
-          OpenIDEA
+          <Icon name="openidea-mark" size={22} />
+          <T>Connections</T>
         </h1>
-        <Button variant="ghost" icon="plus" onClick={onAdd}>
-          Add Connection
-        </Button>
+        <IconButton className={styles.addButton} icon="plus" iconSize={20} title="Add Connection" onClick={onAdd} />
       </header>
       <main className={clsx(mobile.pages, styles.island)}>
         <Hosts {...props} />

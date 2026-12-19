@@ -9,7 +9,7 @@ import {
   type PointerEvent,
   type ReactNode,
 } from "react";
-import { createPortal } from "react-dom";
+import { createPortal, flushSync } from "react-dom";
 import { useFormFactor } from "@/platform/formFactor";
 import clsx from "clsx";
 import { usePlatform } from "@/platform/platformInfo";
@@ -102,7 +102,20 @@ export function DialogButtons({
   const platform = useDialogPlatform(override);
   const given = useGivenTx();
   return (
-    <div className={styles.buttons}>
+    <div
+      className={styles.buttons}
+      onKeyDown={(event) => {
+        if (event.defaultPrevented || event.altKey || event.metaKey || event.ctrlKey || event.shiftKey) return;
+        if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return;
+        const enabled = [...event.currentTarget.querySelectorAll<HTMLButtonElement>("button:not(:disabled)")];
+        const index = enabled.indexOf(event.target as HTMLButtonElement);
+        if (index < 0 || enabled.length < 2) return;
+        event.preventDefault();
+        event.stopPropagation();
+        const step = event.key === "ArrowRight" ? 1 : -1;
+        enabled[(index + step + enabled.length) % enabled.length]?.focus({ preventScroll: true });
+      }}
+    >
       {orderDialogButtons(buttons, platform).map((b) => (
         <Button
           key={b.label}
@@ -488,7 +501,8 @@ function DialogInner({
         if (topPopupElement() !== el) return null;
         return phoneBottomSheet ? el : el.closest<HTMLElement>("[data-dialog-backdrop]");
       },
-      complete: () => (buttonsRef.current?.find((b) => b.role === "cancel")?.onClick ?? onCloseRef.current)(),
+      complete: () =>
+        flushSync(() => (buttonsRef.current?.find((b) => b.role === "cancel")?.onClick ?? onCloseRef.current)()),
     });
   }, [sheet, phoneBottomSheet]);
   const takesFocusRef = useRef(takesFocus);
