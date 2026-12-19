@@ -39,6 +39,14 @@ pub(crate) const METHOD_NOT_FOUND: i64 = -32601;
 const INVALID_PARAMS: i64 = -32602;
 /// The requested folder isn't in a project the IDE serves (or has no tools there).
 pub(crate) const NOT_OPEN: i64 = -32001;
+/// Concise guidance included in `initialize.instructions` steering agents toward IDE-exclusive
+/// LSP, refactoring, and diagnostic tools rather than plain-text search/replace fallbacks.
+const CODE_INSIGHT_GUIDANCE: &str = " For code navigation, refactoring, and diagnostics, prefer \
+OpenIDEA's language-server tools over text search or plain-text replacement: use `search_symbol`, \
+`get_symbol_info`, `find_references`, `find_implementations`, `get_call_hierarchy`, and \
+`get_type_hierarchy` to inspect code semantically; `rename_refactoring`, `reformat_file`, and \
+`optimize_imports` for type-safe edits; and `check_files` for fast incremental diagnostics after edits.";
+
 /// Which project serves the connection's folder: `{"root": "<path>"}`, or `{"root": null}`
 /// for none. The stdio bridge asks it to pick the IDE process for its folder.
 pub(crate) const SERVES_FOLDER: &str = "openidea/servesFolder";
@@ -223,7 +231,7 @@ impl ProjectSession<'_> {
                  its `roots` are every project in the IDE workspace. That is the scope to search and read, \
                  not a list of projects to change; it doesn't change your working directory or \
                  permissions. Pass another root as `projectPath` to reach that project. Call it again \
-                 when the user switches projects or attaches one.{without_project}"
+                 when the user switches projects or attaches one.{CODE_INSIGHT_GUIDANCE}{without_project}"
             ),
         )
     }
