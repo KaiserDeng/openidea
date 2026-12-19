@@ -375,14 +375,16 @@ test.describe("narrow Android phone", () => {
     userAgent: "Mozilla/5.0 (Linux; Android 15) AppleWebKit/537.36 Chrome/131.0.0.0 Mobile Safari/537.36",
   });
 
-  test("keeps hosts, inline projects, add connection and the SSH form touch sized", async ({ page }, info) => {
+  test("keeps projects, host chips, hosts, add connection and the SSH form touch sized", async ({ page }, info) => {
     await page.emulateMedia({ colorScheme: "dark" });
     await boot(page);
     await connect(page, /Studio Mac/);
     await button(page, "Back").tap();
     await expect(button(page, /Host details for Studio Mac/)).toBeVisible();
-    await expect(button(page, /Open checkout-api on Studio Mac/)).toBeVisible();
     await photo(page, info, "android-hosts", 48);
+    await page.getByRole("tab", { name: /Projects/ }).tap();
+    await expect(button(page, /Open checkout-api on Studio Mac/)).toBeVisible();
+    await photo(page, info, "android-projects", 48);
     await button(page, "Add Connection").tap();
     await photo(page, info, "android-add", 48);
     await button(page, /Connect via SSH/).tap();
@@ -432,7 +434,7 @@ test("a long host label leaves room for the project and Git branch", async ({ pa
   }
 });
 
-test("shows local, bridged remote and direct projects under hosts on Connections without a separate via flow", async ({
+test("shows local, bridged remote and direct projects in unified Workspaces with 1-tap host chips", async ({
   page,
 }, info) => {
   await boot(page);
@@ -440,31 +442,33 @@ test("shows local, bridged remote and direct projects under hosts on Connections
   await button(page, "Back").tap();
   await connect(page, /Orbit VM/);
   await button(page, "Back").tap();
+  await page.getByRole("tab", { name: /Projects/ }).tap();
   const localRow = button(page, /Open checkout-api on Studio Mac/);
   const sshBridgedRow = button(page, /Open render-worker on Lab VM via Studio Mac/);
   const p2pBridgedRow = button(page, /Open release-kit on Orbit VM via Studio Mac/);
   const wslBridgedRow = button(page, /Open site on Ubuntu via Studio Mac/);
   const directRow = button(page, /Open checkout-api on Orbit VM/);
-  await expect(localRow).toContainText("Local");
+  await expect(localRow).toContainText("P2P · Studio Mac");
   await expect(localRow.locator("[data-remote-hops]")).toHaveCount(0);
   await expect(localRow.locator("[data-remote-hop]")).toHaveCount(0);
   await expect(sshBridgedRow).toContainText("SSH · Lab VM");
   await expect(sshBridgedRow.locator('[data-remote-hops="iroh->ssh"]')).toBeVisible();
   await expect(sshBridgedRow.locator("[data-remote-hop]")).toBeVisible();
-  await expect(p2pBridgedRow).toContainText("P2P · Orbit VM");
-  await expect(p2pBridgedRow).not.toContainText("via Studio Mac");
+  await expect(p2pBridgedRow).toContainText("P2P · Orbit VM via Studio Mac");
   await expect(p2pBridgedRow.locator('[data-remote-hops="iroh->iroh"]')).toBeVisible();
   await expect(p2pBridgedRow.locator("[data-remote-hop]")).toBeVisible();
   await expect(wslBridgedRow).toContainText("WSL · Ubuntu");
   await expect(wslBridgedRow.locator('[data-remote-hops="iroh->wsl"]')).toBeVisible();
-  await expect(directRow).toContainText("Direct");
+  await expect(directRow).toContainText("P2P · Orbit VM");
   await expect(directRow.locator("[data-remote-hops]")).toHaveCount(0);
   await expect(directRow.locator("[data-remote-hop]")).toHaveCount(0);
-  await photo(page, info, "06-connections-tree");
+  await photo(page, info, "06-workspaces-projects");
 
-  await button(page, "Collapse projects on Studio Mac").tap();
+  const chips = page.getByRole("group", { name: "Filter hosts" });
+  await chips.getByRole("button", { name: "Orbit VM", exact: true }).tap();
+  await expect(directRow).toBeVisible();
   await expect(sshBridgedRow).toHaveCount(0);
-  await button(page, "Expand projects on Studio Mac").tap();
+  await chips.getByRole("button", { name: "All", exact: true }).tap();
 
   await sshBridgedRow.tap();
   const active = widget(page, /render-worker.*Lab VM.*SSH/);
@@ -480,6 +484,7 @@ test("desktop-local targets stay on the paired desktop without a direct grant", 
   await boot(page);
   await connect(page, /Studio Mac/);
   await button(page, "Back").tap();
+  await page.getByRole("tab", { name: /Projects/ }).tap();
   await button(page, /Actions for site on Ubuntu via Studio Mac/).tap();
   await expect(page.getByRole("menuitem", { name: "Pin", exact: true })).toBeVisible();
   await expect(page.getByRole("menuitem", { name: /Connect without/ })).toHaveCount(0);
@@ -491,7 +496,7 @@ test("desktop-local targets stay on the paired desktop without a direct grant", 
   ]);
 });
 
-test("returns to Connections without closing the project and filters a long list by the named destination", async ({
+test("jumps directly from workbench to unified Workspaces without closing the project and filters a long list", async ({
   page,
 }, info) => {
   await page.setViewportSize({ width: 320, height: 667 });
@@ -520,19 +525,18 @@ test("returns to Connections without closing the project and filters a long list
   await button(page, /Open site on Studio Mac/).tap();
   const project = widget(page, /site.*Studio Mac/);
   await project.tap();
-  const sheet = page.getByRole("dialog", { name: "Switch Project" });
-  const list = sheet.locator("[data-dialog-body]");
-  await expect(sheet.getByRole("button", { name: /Open api-15/ })).toBeAttached();
+  // No intermediate Switch Project sheet — straight into unified Workspaces Home on Projects tab.
+  await expect(page.getByRole("dialog", { name: "Switch Project" })).toHaveCount(0);
+  await expect(page.getByRole("heading", { name: "Workspaces" })).toBeVisible();
+  await expect(page.getByRole("tab", { name: /Projects/ })).toHaveAttribute("aria-selected", "true");
+  await expect(button(page, /Open api-15/)).toBeAttached();
   await photo(page, info, "switch-long-list");
-  await sheet.getByRole("textbox", { name: "Search projects" }).fill("Build VM");
-  await expect(sheet.getByRole("button", { name: /Open site/ })).toHaveCount(0);
-  const row = sheet.getByRole("button", { name: /Open api-0 on Build VM via Studio Mac/ });
+  await page.getByRole("textbox", { name: "Search projects or hosts" }).fill("Build VM");
+  await expect(button(page, /Open site/)).toHaveCount(0);
+  const row = button(page, /Open api-0 on Build VM via Studio Mac/);
   await expect(row.getByText("SSH · Build VM", { exact: true })).toBeVisible();
   await expect(row).not.toContainText(/via Studio Mac|\/work\/api-0/);
-  await list.evaluate((el) => (el.scrollTop = el.scrollHeight));
-  expect(await list.evaluate((el) => el.scrollTop)).toBeGreaterThan(0);
-  await expect(button(page, "Close Project…")).toBeInViewport();
-  await button(page, "Connections").tap();
+  await page.getByRole("tab", { name: /Hosts/ }).tap();
   await expect(page.getByRole("heading", { name: "Paired Computers" })).toBeVisible();
   await photo(page, info, "switch-to-hosts");
   await button(page, "Host details for Studio Mac").tap();
@@ -551,16 +555,19 @@ test("a desktop grant and a direct route to the same verified checkout share a p
   await connect(page, /Studio Mac/);
   await button(page, /Open release-kit on Orbit VM via Studio Mac/).tap();
   await widget(page, /release-kit.*via Studio Mac/).tap();
-  await button(page, "Connections").tap();
   await button(page, /Actions for release-kit on Orbit VM via Studio Mac/).tap();
   await page.getByRole("menuitem", { name: "Connect without Studio Mac" }).tap();
   await button(page, /Open release-kit on Orbit VM/).tap();
   await expect(widget(page, /release-kit.*Orbit VM/)).not.toContainText("via");
   expect(await ipcCalls(page, "phone_host_save")).toMatchObject([{ addr: { id: "peer-3" }, pairingId: "grant-3" }]);
   await widget(page, /release-kit/).tap();
-  const sheet = page.getByRole("dialog", { name: "Switch Project" });
-  await expect(sheet.getByRole("button", { name: /Open release-kit/ })).toHaveCount(1);
-  await sheet.getByRole("button", { name: "Close", exact: true }).tap();
+  await expect(page.getByRole("heading", { name: "Workspaces" })).toBeVisible();
+  await expect(button(page, /Open release-kit/)).toHaveCount(1);
+  // Alternate bridged route is tucked inside the row menu rather than duplicated in the list.
+  await button(page, /Actions for release-kit on Orbit VM/).tap();
+  await expect(page.getByRole("menuitem", { name: "Route via Studio Mac" })).toBeVisible();
+  await page.keyboard.press("Escape");
+  await button(page, "Back").tap();
   await button(page, /Agents/).tap();
   await page
     .getByRole("listitem")
@@ -568,8 +575,8 @@ test("a desktop grant and a direct route to the same verified checkout share a p
     .tap();
   await expect(button(page, "Allow Once")).toBeVisible();
   await widget(page, /release-kit.*Orbit VM/).tap();
-  await expect(sheet).toBeVisible();
-  await sheet.getByRole("button", { name: "Close", exact: true }).tap();
+  await expect(page.getByRole("heading", { name: "Workspaces" })).toBeVisible();
+  await button(page, "Back").tap();
   await button(page, "Back").tap();
   await button(page, "More").tap();
   await expect(page.getByText("Could not check or update ssh-passwords.json")).toHaveCount(0);
@@ -585,17 +592,19 @@ test("switch same-named projects on two hosts without disconnecting on failure",
   await button(page, "Back").tap();
   await connect(page, /Orbit VM/);
   await button(page, "Back").tap();
+  await page.getByRole("tab", { name: /Projects/ }).tap();
   await button(page, /Actions for checkout-api on Studio Mac/).tap();
   await page.getByRole("menuitem", { name: "Pin", exact: true }).tap();
   await button(page, /Open checkout-api on Studio Mac/).tap();
   await expect(widget(page, /checkout-api.*Studio Mac/)).toBeVisible();
   await boot(page);
   expect(await ipcCalls(page, "phone_connect")).toHaveLength(0);
+  await expect(page.getByRole("tab", { name: /Projects/ })).toHaveAttribute("aria-selected", "true");
   await photo(page, info, "07-home");
   await button(page, /Open checkout-api on Studio Mac/).tap();
   const project = widget(page, /checkout-api.*Studio Mac/);
   await project.tap();
-  await expect(page.getByRole("dialog", { name: "Switch Project" })).toBeVisible();
+  await expect(page.getByRole("heading", { name: "Workspaces" })).toBeVisible();
   await photo(page, info, "08-switch-project");
   await page.evaluate(() => {
     const { handlers } = window.__ipc;
@@ -679,103 +688,47 @@ for (const scheme of ["light", "dark"] as const) {
 }
 
 for (const scheme of ["light", "dark"] as const) {
-  test(`pins the active connection header while scrolling long project lists and anchors scroll on fold (${scheme})`, async ({
+  test(`swipes an open project to close it and uses long-press quick switch (${scheme})`, async ({
     page,
+    browserName,
   }, info) => {
     await page.emulateMedia({ colorScheme: scheme });
     await boot(page);
-    await page.evaluate(() => {
-      const { handlers } = window.__ipc;
-      const invoke = handlers.remote_invoke!;
-      handlers.remote_invoke = (args) => {
-        if (args.cmd === "recent_projects") {
-          const id = Number(args.connection);
-          const list =
-            id === 1
-              ? Array.from({ length: 18 }, (_, i) =>
-                  i % 2 === 0 ? `/work/studio-app-${i + 1}` : `ssh://lab/work/lab-service-${i + 1}`,
-                )
-              : id === 3
-                ? Array.from({ length: 14 }, (_, i) => `/work/orbit-worker-${i + 1}`)
-                : ["/work/docs-site"];
-          return JSON.stringify(
-            list.map((path, index) => ({
-              path,
-              name: path.split("/").pop(),
-              branch: "main",
-              openedAtMs: 100 - index,
-            })),
-          );
-        }
-        return invoke(args);
-      };
-    });
     await connect(page, /Studio Mac/);
-    await button(page, "Back").tap();
-    await connect(page, /Orbit VM/);
-    await button(page, "Back").tap();
+    await button(page, /Open checkout-api on Studio Mac/).tap();
+    await widget(page, /checkout-api.*Studio Mac/).tap();
+    await button(page, /Open storefront on Studio Mac/).tap();
+    const storefront = widget(page, /storefront.*Studio Mac/);
+    await expect(storefront).toBeVisible();
 
-    const studioHeader = button(page, /^(Collapse|Expand) projects on Studio Mac$/);
-    const orbitHeader = button(page, /^(Collapse|Expand) projects on Orbit VM$/);
-    await expect(studioHeader).toContainText("18");
-    await expect(orbitHeader).toContainText("14");
-    await button(page, "Show 13 more").tap();
-    await button(page, "Show 9 more").tap();
+    // Long-press / context menu on header pill opens quick switcher with previous project.
+    await storefront.dispatchEvent("contextmenu");
+    await expect(page.getByRole("dialog", { name: "storefront" })).toBeVisible();
+    await photo(page, info, `14-quick-popover-${scheme}`);
+    await page.getByRole("menuitem", { name: "Switch to checkout-api" }).tap();
+    await expect(widget(page, /checkout-api.*Studio Mac/)).toBeVisible();
 
-    const list = page.locator("main [class*='list']").first();
-    const listBox = (await list.boundingBox())!;
-    const studioGroup = studioHeader.locator("xpath=ancestor::div[contains(@class, 'group')][1]");
-    const orbitGroup = orbitHeader.locator("xpath=ancestor::div[contains(@class, 'group')][1]");
-
-    // Return to the top after tapping Show 9 more (which scrolled the second host into view).
-    await list.evaluate((el) => {
-      el.scrollTop = 0;
-    });
-    await expect(studioGroup).not.toHaveAttribute("data-stuck", "");
-    await expect(orbitGroup).not.toHaveAttribute("data-stuck", "");
-
-    // Scroll deep into Studio Mac's projects: Studio Mac pins at the top of the list above scrolling rows.
-    await list.evaluate((el) => {
-      el.scrollTop = 520;
-    });
-    await expect(studioGroup).toHaveAttribute("data-stuck", "");
-    await expect(orbitGroup).not.toHaveAttribute("data-stuck", "");
-    const pinnedBox = (await studioHeader.boundingBox())!;
-    expect(Math.abs(pinnedBox.y - listBox.y)).toBeLessThanOrEqual(4);
-    const topHit = await page.evaluate(
-      ({ x, y }) => document.elementFromPoint(x, y)?.closest("button")?.getAttribute("aria-label"),
-      { x: pinnedBox.x + pinnedBox.width / 2, y: pinnedBox.y + pinnedBox.height / 2 },
-    );
-    expect(topHit).toBe("Collapse projects on Studio Mac");
-    await photo(page, info, `14-sticky-pinned-${scheme}`);
-
-    // Tap the center of the pinned header to fold: projects collapse and Studio Mac anchors right under the thumb.
-    await studioHeader.tap();
-    await expect(button(page, /Open studio-app-1 on Studio Mac/)).toHaveCount(0);
-    const foldedStudio = button(page, "Expand projects on Studio Mac");
-    await expect(foldedStudio).toHaveAttribute("aria-expanded", "false");
-    await expect(studioGroup).not.toHaveAttribute("data-stuck", "");
-    const anchoredBox = (await foldedStudio.boundingBox())!;
-    expect(anchoredBox.y).toBeGreaterThanOrEqual(listBox.y - 2);
-    expect(anchoredBox.y).toBeLessThanOrEqual(listBox.y + 60);
-    await expect(orbitHeader).toBeInViewport();
-    await photo(page, info, `15-sticky-folded-${scheme}`);
-
-    // Unfold Studio Mac, then scroll down into Orbit VM: Studio Mac unsticks and Orbit VM takes over pinned at top.
-    await foldedStudio.tap();
-    await expect(button(page, /Open studio-app-1 on Studio Mac/)).toBeVisible();
-    const orbitScroll = await orbitHeader.evaluate((el) => {
-      const container = el.closest("[class*='list']") as HTMLElement;
-      const delta = el.getBoundingClientRect().top - container.getBoundingClientRect().top;
-      return container.scrollTop + delta + 260;
-    });
-    await list.evaluate((el, y) => {
-      el.scrollTop = y;
-    }, orbitScroll);
-    await expect(studioGroup).not.toHaveAttribute("data-stuck", "");
-    await expect(orbitGroup).toHaveAttribute("data-stuck", "");
-    const orbitPinnedBox = (await orbitHeader.boundingBox())!;
-    expect(Math.abs(orbitPinnedBox.y - listBox.y)).toBeLessThanOrEqual(4);
+    // Return to unified Workspaces Home and swipe left on storefront to reveal Close.
+    await widget(page, /checkout-api.*Studio Mac/).tap();
+    await expect(page.getByRole("heading", { name: "Workspaces" })).toBeVisible();
+    await photo(page, info, `15-workspaces-open-${scheme}`);
+    const row = button(page, /Open storefront on Studio Mac/);
+    const closeBtn = button(page, "Close storefront");
+    await expect(closeBtn).toHaveCount(0);
+    const box = (await row.boundingBox())!;
+    const touch = browserName === "chromium" ? await finger(page) : null;
+    if (touch) {
+      const y = box.y + box.height / 2;
+      await touch.down(250, y);
+      for (let x = 230; x >= 90; x -= 20) await touch.move(x, y);
+      await touch.up();
+    } else {
+      await page.getByLabel("Close storefront").evaluate((el) => el.scrollIntoView({ inline: "end" }));
+    }
+    await expect(closeBtn).toBeInViewport({ ratio: 1 });
+    await photo(page, info, `16-swipe-close-${scheme}`);
+    await page.getByRole("tab", { name: /Hosts/ }).tap();
+    await photo(page, info, `17-hosts-cards-${scheme}`);
   });
 }
 

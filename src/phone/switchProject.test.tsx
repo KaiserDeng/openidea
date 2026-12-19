@@ -7,6 +7,7 @@ import { provideLeaveProjectGuard, useProject } from "@/platform/project";
 import { projectLocation } from "@/platform/remote";
 import { bootPhone } from "./boot";
 import {
+  canonicalizeWorkspaces,
   emptyCatalog,
   loadCatalog,
   projectAt,
@@ -286,4 +287,68 @@ it("keeps the light theme across connection switches and cold relaunch while the
   render(<Relaunched />);
   await screen.findByRole("button", { name: /Open app on Studio/ });
   expect(document.documentElement.dataset.theme).toBe("light");
+});
+
+it("deduplicates direct and bridged P2P routes by cryptographic endpoint ID without merging unverified SSH aliases", () => {
+  const peerId = "cd".repeat(32);
+  const directPeer = { id: peerId, name: "Orbit", host: true, transport: "iroh" as const };
+  const sshPeer = { id: "ssh:box", name: "box", host: true, transport: "ssh" as const };
+  const bridgedP2p = {
+    ...projectAt(studio, `iroh://${peerId}/work/checkout-api`),
+    hostName: "Orbit",
+    open: true,
+    pinned: true,
+  };
+  const directP2p = {
+    ...projectAt(directPeer, "/work/checkout-api/", {
+      name: "checkout-api",
+      path: "/work/checkout-api/",
+      branch: "main",
+      openedAtMs: null,
+    }),
+    open: false,
+  };
+  const bridgedSsh = projectAt(studio, "ssh://box/work/api");
+  const directSsh = projectAt(sshPeer, "/work/api");
+  const hosts = [studio, directPeer, sshPeer];
+
+  // When neither P2P route is current, the direct route wins and inherits open/pinned/branch metadata.
+  const collapsed = canonicalizeWorkspaces([bridgedP2p, directP2p, bridgedSsh, directSsh], hosts);
+  expect(collapsed).toHaveLength(3);
+  const p2pGroup = collapsed.find((g) => g.primary.name === "checkout-api")!;
+  expect(p2pGroup.primary).toMatchObject({ hostId: peerId, via: undefined, open: true, pinned: true, branch: "main" });
+  expect(p2pGroup.alternates).toEqual([bridgedP2p]);
+  expect(p2pGroup.openTarget).toBe(bridgedP2p);
+
+  // When the bridged route is currently active, it remains primary with the direct route offered as alternate.
+  const activeBridged = canonicalizeWorkspaces([bridgedP2p, directP2p], hosts, bridgedP2p);
+  expect(activeBridged).toHaveLength(1);
+  expect(activeBridged[0]!.primary).toMatchObject({ hostId: studio.id, via: "Studio" });
+  expect(activeBridged[0]!.alternates).toEqual([directP2p]);
+});
+
+it("jumps directly to unified Workspaces Home with warm Back return and supports long-press quick switching", async () => {
+  const draft = await launch();
+  // Tapping the project pill opens unified Workspaces Home directly (no Switch Project dialog).
+  const pill = screen.getByRole("button", { name: /app · Studio · P2P/ });
+  fireEvent.click(pill);
+  expect(screen.queryByRole("dialog", { name: "Switch Project" })).toBeNull();
+  expect(screen.getByRole("heading", { name: "Workspaces" })).toBeVisible();
+  expect(screen.getByRole("tab", { name: /Projects/ })).toHaveAttribute("aria-selected", "true");
+
+  // Returning via Back keeps the active workbench warm without remounting or losing unsent draft text.
+  fireEvent.click(screen.getByRole("button", { name: "Back" }));
+  expect(screen.queryByRole("heading", { name: "Workspaces" })).toBeNull();
+  expect(screen.getByLabelText("Draft")).toBe(draft);
+  expect(draft).toHaveValue("Not sent");
+
+  // Switch to Orbit via unified Home, then use the quick menu (context menu / long press) to switch back.
+  await switchToOrbit();
+  await waitFor(() => expect(useActiveWorkspace.getState().current?.hostId).toBe("two"));
+  const orbitPill = screen.getByRole("button", { name: /app · Orbit · P2P/ });
+  fireEvent.contextMenu(orbitPill);
+  const quickMenu = await screen.findByRole("dialog", { name: "app" });
+  expect(quickMenu).toBeVisible();
+  fireEvent.click(screen.getByRole("menuitem", { name: "Switch to app" }));
+  await waitFor(() => expect(useActiveWorkspace.getState().current?.hostId).toBe("one"));
 });

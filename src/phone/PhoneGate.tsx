@@ -4,7 +4,7 @@ import { executeAction, registerActions } from "@/platform/actions";
 import { emitLocalIdeEvent, onIdeEvent, type IdeEvent, type ProjectInfo } from "@/platform/ipc";
 import { confirmLeaveProject, useProject } from "@/platform/project";
 import { tx, useTx } from "@/platform/i18n";
-import { Button, Icon, IconButton, Spinner, T } from "@/ui";
+import { Badge, Button, Icon, IconButton, MenuList, Popup, Spinner, T, type MenuItem } from "@/ui";
 import { backFromPopup, isPopupOpen } from "@/ui/popupState";
 import { installSwipe, isIOSDevice } from "@/ui/swipe";
 import { ask, confirm, MessagesHost, showError } from "@/workbench/messages";
@@ -12,6 +12,7 @@ import { maybeEditorService } from "@/workbench/contributions";
 import { ProjectBadge } from "@/workbench/ProjectBadge";
 import { PhoneControls, setMobilePage, useMobileShell } from "@/workbench/mobile/store";
 import {
+  canonicalWorkspaces,
   emptyCatalog,
   forgetHost,
   listProjects,
@@ -61,7 +62,7 @@ import {
   transportOf,
   WorkspaceHome,
   workspaceLabel,
-  WorkspacePicker,
+  type HomeTab,
 } from "./WorkspaceViews";
 import styles from "./PhoneGate.module.css";
 
@@ -71,7 +72,7 @@ type HostScreen = {
   session: PhoneSession;
   offline?: boolean;
 };
-type Screen = { kind: "loading" } | { kind: "home" } | { kind: "add" } | HostScreen;
+type Screen = { kind: "loading" } | { kind: "home"; tab?: HomeTab } | { kind: "add" } | HostScreen;
 
 type Operation = { message: string; retry: () => void; host?: PhoneHost; error?: string; initializing?: boolean };
 type PhoneEvent = { connection: number; view: number | null; event: IdeEvent };
@@ -92,7 +93,7 @@ export function PhoneGate({
   const history = useRef(catalog);
   const [screen, setScreen] = useState<Screen>({ kind: "loading" });
   const [covered, setCovered] = useState(false);
-  const [picker, setPicker] = useState(false);
+  const [quickMenu, setQuickMenu] = useState(false);
   const [operation, setOperation] = useState<Operation>();
   const [warning, setWarning] = useState("");
   const [unpairNotice, setUnpairNotice] = useState("");
@@ -102,10 +103,26 @@ export function PhoneGate({
   const staging = useRef<{ id: number; connection: number } | null>(null);
   const recovery = useRef<ReturnType<typeof recoverPhone> | null>(null);
   const gate = useRef<HTMLDivElement>(null);
+  const widgetRef = useRef<HTMLButtonElement>(null);
+  const longPress = useRef<{ timer: number; x: number; y: number; fired: boolean; cleanup: () => void } | null>(null);
+  const suppressClick = useRef(false);
   const current = useActiveWorkspace((s) => s.current);
   const previous = useActiveWorkspace((s) => s.previous);
   const workspaces = useMemo(() => visibleProjects(catalog), [catalog]);
+  const workspaceGroups = useMemo(() => canonicalWorkspaces(catalog, current), [catalog, current]);
   const showing = visible || covered;
+
+  const clearLongPress = () => {
+    if (longPress.current) {
+      window.clearTimeout(longPress.current.timer);
+      longPress.current.cleanup();
+      longPress.current = null;
+    }
+  };
+  useEffect(() => () => clearLongPress(), []);
+  useEffect(() => {
+    if (showing) clearLongPress();
+  }, [showing]);
 
   function update(next: Catalog) {
     history.current = next;
@@ -123,15 +140,16 @@ export function PhoneGate({
     if (id === statusId.current) update(withHosts(history.current, status));
     return status;
   };
-  const home = () => {
-    setPicker(false);
+  const home = (tab?: HomeTab) => {
+    clearLongPress();
+    setQuickMenu(false);
     setOperation(undefined);
     setCovered(true);
-    setScreen({ kind: "home" });
+    setScreen({ kind: "home", tab });
   };
   const workbench = () => {
+    setQuickMenu(false);
     setCovered(false);
-    setPicker(false);
     setOperation(undefined);
   };
   const cancel = () => {
@@ -266,7 +284,7 @@ export function PhoneGate({
       retry: () => void open(w, target),
       host: hostFor(w.hostId),
     };
-    setPicker(false);
+    setQuickMenu(false);
     if (old) setCovered(false);
     setOperation(request);
     let candidate: PhoneWindow | undefined;
@@ -397,10 +415,26 @@ export function PhoneGate({
         if (active === view) clearCurrent();
       }
       const c = history.current;
-      update({ ...c, entries: c.entries.map((e) => (e.key === workspace.key ? { ...e, open: false } : e)) });
-      if (view && active === view) home();
+      update({
+        ...c,
+        entries: c.entries.map((e) => (e.key === workspace.key || sameRoute(e, workspace) ? { ...e, open: false } : e)),
+      });
+      if (view && active === view) home("projects");
     } catch (e) {
       maybeEditorService()?.cancelClose?.();
+      await showError(tx("Close Project"), phoneError(e));
+    }
+  };
+  const closeWorkspace = async (w: Workspace) => {
+    const parked = windows.live.get(w.key);
+    const live =
+      (parked && sameRoute(parked.workspace, w) ? parked.session : undefined) ??
+      (windows.current?.session.id === w.hostId ? windows.current.session : undefined) ??
+      [...windows.live.values()].find((v) => v.session.id === w.hostId)?.session;
+    try {
+      const session = live ?? (await connectSaved(w.hostId, ++attempt.current));
+      if (session) await close(w, session);
+    } catch (e) {
       await showError(tx("Close Project"), phoneError(e));
     }
   };
@@ -450,7 +484,7 @@ export function PhoneGate({
       for (const view of windows.live.values()) if (view.workspace.hostId === host.id) windows.remove(view);
       if (useActiveWorkspace.getState().previous?.hostId === host.id) useActiveWorkspace.setState({ previous: null });
       const next = update(forgetHost(history.current, host.id));
-      if (next.hosts.length) home();
+      if (next.hosts.length) home("hosts");
       else {
         setScreen({ kind: "add" });
         setOperation(undefined);
@@ -461,11 +495,14 @@ export function PhoneGate({
       await syncStatus().catch(report);
     }
   };
-  const changeEntry = (w: Workspace, remove = false) => {
+  const changeEntry = (w: Workspace, remove = false, alternates: readonly Workspace[] = []) => {
+    const targets = [w, ...alternates];
+    const keys = new Set(targets.map((entry) => entry.key));
+    const matchesTarget = (entry: Workspace) => keys.has(entry.key) || targets.some((t) => sameRoute(entry, t));
     const c = history.current;
     update({
       ...c,
-      entries: c.entries.map((e) => (e.key !== w.key ? e : { ...e, pinned: !remove && !w.pinned, hidden: remove })),
+      entries: c.entries.map((e) => (!matchesTarget(e) ? e : { ...e, pinned: !remove && !w.pinned, hidden: remove })),
     });
   };
   const rename = (host: PhoneHost, name: string) => {
@@ -542,7 +579,7 @@ export function PhoneGate({
   const changed = useEffectEvent((connection: number) => {
     if (screen.kind === "projects" && !screen.offline && screen.session.connection === connection)
       void refresh(screen.session, screen.host).catch(report);
-    else if ((covered || picker) && windows.current?.session.connection === connection) {
+    else if (covered && windows.current?.session.connection === connection) {
       const host = hostFor(windows.current.session.id);
       if (host) void refresh(windows.current.session, host).catch(report);
     }
@@ -633,7 +670,7 @@ export function PhoneGate({
     };
   }, [windows]);
 
-  const showPicker = useEffectEvent(async () => {
+  const showHome = useEffectEvent(async () => {
     const recovering = usePhoneRecovery.getState().current;
     if (recovering) {
       if (
@@ -649,12 +686,12 @@ export function PhoneGate({
       recovering.leave();
       return;
     }
+    home("projects");
     if (windows.current) {
-      setPicker(true);
       const { session } = windows.current;
       const host = hostFor(session.id);
       if (host) void refresh(session, host).catch(report);
-    } else home();
+    }
   });
   const closeActive = useEffectEvent(async (arg?: unknown) => {
     const active = windows.current;
@@ -664,7 +701,7 @@ export function PhoneGate({
         ? history.current.entries.find((e) => e.hostId === active.session.id && e.path === arg.path)
         : active.workspace;
     if (w) {
-      setPicker(false);
+      setQuickMenu(false);
       await close(w, active.session);
     }
   });
@@ -693,7 +730,7 @@ export function PhoneGate({
         title: "Switch Project…",
         category: "File",
         icon: "remote",
-        run: () => showPicker(),
+        run: () => showHome(),
       },
       { id: "phone.previousWorkspace", title: "Previous Workspace", category: "File", run: () => previousProject() },
       {
@@ -720,7 +757,7 @@ export function PhoneGate({
     if (screen.kind === "folder") {
       setScreen({ ...screen, kind: "projects" });
     } else if (screen.kind === "home" && current) workbench();
-    else home();
+    else home("hosts");
   }
   const onBack = useEffectEvent(() => {
     if (!showing) return false;
@@ -733,6 +770,7 @@ export function PhoneGate({
     } else back();
     return true;
   });
+  const canSwipeBack = screen.kind !== "home" || (!!current && !visible);
   useEffect(() => {
     if (!showing) return;
     const android = (e: Event) => {
@@ -744,7 +782,7 @@ export function PhoneGate({
     window.addEventListener("openidea:android-back", android);
     window.addEventListener("keydown", key);
     const swipe =
-      isIOSDevice() && screen.kind !== "home" && !operation?.initializing && gate.current
+      isIOSDevice() && canSwipeBack && !operation?.initializing && gate.current
         ? installSwipe(gate.current, {
             axis: "x",
             accept: (touch, event) =>
@@ -758,7 +796,7 @@ export function PhoneGate({
       window.removeEventListener("openidea:android-back", android);
       window.removeEventListener("keydown", key);
     };
-  }, [showing, screen.kind, operation?.initializing]);
+  }, [showing, canSwipeBack, operation?.initializing]);
 
   const picking =
     screen.kind === "projects" ? catalog.entries.filter((e) => e.hostId === screen.host.id && !e.hidden) : [];
@@ -796,27 +834,75 @@ export function PhoneGate({
       <span>{unpairNotice}</span>
     </div>
   ) : null;
-  const relayed = catalog.hosts.find((h) => h.id === current?.hostId)?.relayed;
-  const widget = useMemo(() => {
-    if (!current) return null;
+  const activeHost = catalog.hosts.find((h) => h.id === current?.hostId);
+  const relayed = activeHost?.relayed;
+  const rttMs = activeHost?.rttMs;
+  const widgetDetail = useMemo(() => {
+    if (!current) return "";
     const kind = transportOf(current);
-    const isRelayed = kind === "iroh" && !current.via && relayed === true;
     const transport =
       kind === "iroh" && !current.via && relayed !== undefined
         ? relayed
           ? t("P2P (Relay)")
           : t("P2P (Direct)")
         : transportName(kind);
-    const detail = `${current.hostName} · ${transport}${current.via ? t` via ${current.via}` : ""}`;
+    return `${current.hostName} · ${transport}${current.via ? t` via ${current.via}` : ""}`;
+  }, [current, relayed, t]);
+  const widget = useMemo(() => {
+    if (!current) return null;
+    const kind = transportOf(current);
+    const isRelayed = kind === "iroh" && !current.via && relayed === true;
     return (
       <button
+        ref={widgetRef}
         className={styles.widget}
-        aria-haspopup="dialog"
-        aria-expanded={picker}
-        aria-label={`${current.name} · ${detail}`}
+        aria-expanded={quickMenu}
+        aria-label={`${current.name} · ${widgetDetail}`}
         aria-description={t("Switch Project…")}
-        title={detail}
-        onClick={() => void executeAction("phone.projectsAndConnections")}
+        title={widgetDetail}
+        onPointerDown={(e) => {
+          if (e.pointerType === "mouse" && e.button !== 0) return;
+          clearLongPress();
+          const onEnd = () => {
+            const fired = longPress.current?.fired;
+            clearLongPress();
+            if (fired) suppressClick.current = true;
+          };
+          const cleanup = () => {
+            window.removeEventListener("pointerup", onEnd, true);
+            window.removeEventListener("pointercancel", onEnd, true);
+          };
+          window.addEventListener("pointerup", onEnd, true);
+          window.addEventListener("pointercancel", onEnd, true);
+          const state = {
+            x: e.clientX,
+            y: e.clientY,
+            fired: false,
+            cleanup,
+            timer: window.setTimeout(() => {
+              state.fired = true;
+              setQuickMenu(true);
+            }, 450),
+          };
+          longPress.current = state;
+        }}
+        onPointerMove={(e) => {
+          const lp = longPress.current;
+          if (lp && Math.hypot(e.clientX - lp.x, e.clientY - lp.y) > 8) clearLongPress();
+        }}
+        onContextMenu={(e) => {
+          e.preventDefault();
+          clearLongPress();
+          setQuickMenu(true);
+        }}
+        onClick={() => {
+          clearLongPress();
+          if (suppressClick.current) {
+            suppressClick.current = false;
+            return;
+          }
+          void executeAction("phone.projectsAndConnections");
+        }}
       >
         <ProjectBadge
           name={current.name}
@@ -840,7 +926,35 @@ export function PhoneGate({
         </span>
       </button>
     );
-  }, [current, picker, relayed, t]);
+  }, [current, quickMenu, relayed, t, widgetDetail]);
+  const quickMenuItems = useMemo<MenuItem[]>(() => {
+    if (!current) return [];
+    const items: MenuItem[] = [];
+    if (previous) {
+      items.push({
+        label: t`Switch to ${previous.name}`,
+        verbatim: true,
+        icon: "history",
+        run: () => void executeAction("phone.previousWorkspace"),
+      });
+    }
+    items.push({
+      label: "All Workspaces",
+      icon: "remote",
+      run: () => void executeAction("phone.projectsAndConnections"),
+    });
+    items.push({ kind: "separator" });
+    items.push({
+      label: "Close Project…",
+      icon: "close",
+      danger: true,
+      run: () => void executeAction("phone.closeProject"),
+    });
+    return items;
+  }, [current, previous, t]);
+  const quickStatusTone = !activeHost?.connected ? "neutral" : relayed ? "warning" : "success";
+  const ms = rttMs || "<1";
+  const quickStatusText = rttMs !== undefined ? `${widgetDetail} · ${t`${ms} ms`}` : widgetDetail;
   const notices = !showing && notice;
   return (
     <>
@@ -852,21 +966,28 @@ export function PhoneGate({
             {screen.kind === "loading" && <PhoneBrand loading />}
             {screen.kind === "home" && (
               <WorkspaceHome
+                key={screen.tab ?? "auto"}
                 hosts={catalog.hosts}
                 workspaces={workspaces}
+                workspaceGroups={workspaceGroups}
+                current={current}
+                previous={previous}
+                initialTab={screen.tab}
+                onBack={current && !visible ? workbench : undefined}
                 onConnect={(host) => void selectHost(host)}
                 onFolder={(host) => void selectHost(host, "folder")}
                 onForget={forget}
                 onOpen={open}
-                onPin={(w) => changeEntry(w)}
-                onRemove={(w) => changeEntry(w, true)}
+                onCloseProject={(w) => void closeWorkspace(w)}
+                onPin={(w, alternates) => changeEntry(w, false, alternates)}
+                onRemove={(w, alternates) => changeEntry(w, true, alternates)}
                 onAllow={grant}
                 onAdd={() => setScreen({ kind: "add" })}
                 onRename={rename}
               />
             )}
             {screen.kind === "add" && (
-              <AddConnection onCancel={catalog.hosts.length ? () => home() : undefined} onConnected={paired} />
+              <AddConnection onCancel={catalog.hosts.length ? () => home("hosts") : undefined} onConnected={paired} />
             )}
             {screen.kind === "projects" && (
               <HostProjects
@@ -895,16 +1016,27 @@ export function PhoneGate({
           </div>
         </div>
       )}
-      {picker && current && (
-        <WorkspacePicker
-          workspaces={workspaces}
-          current={current}
-          previous={previous ?? undefined}
-          onSelect={open}
-          onHome={home}
-          onCloseProject={() => void executeAction("phone.closeProject")}
-          onDismiss={() => setPicker(false)}
-        />
+      {quickMenu && current && !showing && (
+        <Popup
+          open
+          anchor={widgetRef}
+          placement="bottom-start"
+          offset={6}
+          onClose={() => setQuickMenu(false)}
+          role="dialog"
+          aria-label={current.name}
+          className={styles.quickPopover}
+        >
+          <div className={styles.quickMeta}>
+            <span aria-hidden="true">
+              <Badge dot tone={quickStatusTone}>
+                {quickStatusText}
+              </Badge>
+            </span>
+            <span>{quickStatusText}</span>
+          </div>
+          <MenuList aria-label={current.name} items={quickMenuItems} onDone={() => setQuickMenu(false)} />
+        </Popup>
       )}
       {children && (
         <PhoneFrame covered={showing} project={widget} notices={notices}>
