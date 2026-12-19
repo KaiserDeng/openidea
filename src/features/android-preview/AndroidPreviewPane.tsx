@@ -1188,12 +1188,13 @@ export function AndroidPreviewPane({
       const current = prev === "fit" ? 1 : prev;
       if (dir > 0) {
         const next = STATIC_ZOOM_STEPS.find((z) => z > current + 0.001);
-        return next ?? STATIC_ZOOM_STEPS[STATIC_ZOOM_STEPS.length - 1];
+        return next ?? STATIC_ZOOM_STEPS[STATIC_ZOOM_STEPS.length - 1] ?? current;
       }
       for (let i = STATIC_ZOOM_STEPS.length - 1; i >= 0; i--) {
-        if (STATIC_ZOOM_STEPS[i] < current - 0.001) return STATIC_ZOOM_STEPS[i];
+        const step = STATIC_ZOOM_STEPS[i];
+        if (step !== undefined && step < current - 0.001) return step;
       }
-      return STATIC_ZOOM_STEPS[0];
+      return STATIC_ZOOM_STEPS[0] ?? current;
     });
   }, []);
 
@@ -1223,7 +1224,7 @@ export function AndroidPreviewPane({
       for (const item of infos) {
         if (px < item.left || px > item.right || py < item.top || py > item.bottom) continue;
         const area = (item.right - item.left) * (item.bottom - item.top);
-        if (!best || area < bestArea || (area === bestArea && item.depth > best.depth)) {
+        if (!best || area < bestArea || (area === bestArea && (item.depth ?? 0) > (best.depth ?? 0))) {
           best = item;
           bestArea = area;
         }
@@ -1238,9 +1239,10 @@ export function AndroidPreviewPane({
   }, []);
 
   const handleStaticClick = useCallback(() => {
-    if (!hoveredViewInfo?.filePath || hoveredViewInfo.lineNumber <= 0) return;
+    const lineNumber = hoveredViewInfo?.lineNumber;
+    if (!hoveredViewInfo?.filePath || lineNumber == null || lineNumber <= 0) return;
     void editorService().openFile(hoveredViewInfo.filePath, {
-      selection: { line: Math.max(0, hoveredViewInfo.lineNumber - 1), col: 0 },
+      selection: { line: Math.max(0, lineNumber - 1), col: 0 },
       focus: true,
     });
   }, [hoveredViewInfo]);
@@ -1261,7 +1263,7 @@ export function AndroidPreviewPane({
         if (!item.filePath || item.lineNumber !== targetLine) continue;
         if (normalizeFsPath(item.filePath) !== targetPath) continue;
         const area = (item.right - item.left) * (item.bottom - item.top);
-        if (!best || area < bestArea || (area === bestArea && item.depth > best.depth)) {
+        if (!best || area < bestArea || (area === bestArea && (item.depth ?? 0) > (best.depth ?? 0))) {
           best = item;
           bestArea = area;
         }
