@@ -1265,11 +1265,18 @@ fn build_project_window(app: &AppHandle, mut config: WindowConfig) -> IdeResult<
                 .build()
         })
         .map_err(|e| {
-            // The shared WebView2 browser disconnected (Runtime updated in the background), so
-            // this and every other new window fails until the app restarts: offer recovery.
+            // The shared WebView2 browser disconnected (the browser process is gone: after a
+            // WebView2 Runtime update in the background, or the process was killed or exited
+            // on its own), so this and every other new window fails until the app restarts.
             #[cfg(target_os = "windows")]
-            crate::windows_webview_recovery::browser_disconnected(app, &e);
-            IdeError::internal(format!("cannot create window: {e}"))
+            let disconnected = crate::windows_webview_recovery::browser_disconnected(app, &e);
+            #[cfg(not(target_os = "windows"))]
+            let disconnected = false;
+            if disconnected {
+                IdeError::internal(crate::windows_webview_recovery::NEW_WINDOW_UNAVAILABLE_MESSAGE.to_owned())
+            } else {
+                IdeError::internal(format!("cannot create window: {e}"))
+            }
         })?;
     #[cfg(target_os = "linux")]
     decorate_csd(&window);
