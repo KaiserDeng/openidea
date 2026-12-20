@@ -34,11 +34,15 @@ Every preview worker launch MUST pass these fixed arguments (mirrored in `crates
 ```text
 -Dfile.encoding=UTF-8
 -Dstdout.encoding=UTF-8
--Xms64m
--Xmx768m
+-Xms32m
+-Xmx1024m
 -XX:MaxMetaspaceSize=256m
+-XX:TieredStopAtLevel=1
 -XX:+UseG1GC
--XX:G1PeriodicGCInterval=10000
+-XX:MinHeapFreeRatio=5
+-XX:MaxHeapFreeRatio=15
+-XX:SoftRefLRUPolicyMSPerMB=0
+-XX:G1PeriodicGCInterval=5000
 -XX:-G1PeriodicGCInvokesConcurrent
 --enable-native-access=ALL-UNNAMED
 --add-opens=java.base/java.lang=ALL-UNNAMED
@@ -55,8 +59,9 @@ Every preview worker launch MUST pass these fixed arguments (mirrored in `crates
 
 Rationale from `jdeps --jdk-internals` on `layoutlib-17.1.1.jar` and runtime matrix tests:
 
-- `-Xms64m -Xmx768m -XX:MaxMetaspaceSize=256m`: a resident worker keeps layoutlib, the Compose runtime and merged project/framework resources in memory. Without a cap the JVM sizes its heap at 1/4 of physical RAM (4 GB on a 16 GB machine) and a large Compose project reached ~1.7 GB committed. The cap bounds one project's worker; renders that exceed it fail with `OutOfMemoryError` instead of starving the machine.
-- `-XX:+UseG1GC -XX:G1PeriodicGCInterval=10000 -XX:-G1PeriodicGCInvokesConcurrent`: G1 runs a periodic (non-concurrent) collection when idle so the committed heap is returned to the OS between sessions instead of staying at its peak.
+- `-Xms32m -Xmx1024m -XX:MaxMetaspaceSize=256m`: a resident worker keeps layoutlib, the Compose runtime and merged project/framework resources in memory. Without a cap the JVM sizes its heap at 1/4 of physical RAM (4 GB on a 16 GB machine) and a large Compose project reached ~1.7 GB committed. The cap bounds one project's worker; renders that exceed it fail with `OutOfMemoryError` instead of starving the machine. 768 MiB was too tight for a real Compose project with interactive mode, where the render session, the frame buffers and the tooling state all stay live; `ide-android-preview` recycles the worker above 1280 MiB resident or after 50 renders.
+- `-XX:TieredStopAtLevel=1`: C1-only JIT. It skips the ~100 MiB C2 code cache and shortens cold start, which matters more than peak throughput for a preview worker.
+- `-XX:+UseG1GC -XX:MinHeapFreeRatio=5 -XX:MaxHeapFreeRatio=15 -XX:SoftRefLRUPolicyMSPerMB=0 -XX:G1PeriodicGCInterval=5000 -XX:-G1PeriodicGCInvokesConcurrent`: G1 shrinks the committed heap aggressively and runs a periodic (non-concurrent) collection when idle, so heap pages go back to the OS between renders instead of staying at their peak.
 - `--enable-native-access=ALL-UNNAMED`: required on JDK 24/25+ (accepted silently on JDK 21) so `Bridge.loadNativeLibraries` calls `System.load` for `libandroid_runtime.dll` / `layoutlib_jni.{dll,so,dylib}` with zero warnings.
 - `--add-exports=java.base/{jdk.internal.ref,sun.util.locale,sun.util.locale.provider}=ALL-UNNAMED`: covers `android.system.SystemCleaner` → `jdk.internal.ref.CleanerFactory`, `libcore.icu.LocaleData` → `sun.util.locale.provider.CalendarDataUtility`, and `libcore.icu.SimpleDateFormatData` → `sun.util.locale.LanguageTag`.
 - `--add-opens=java.base/...` and `--add-opens=java.desktop/...`: covers reflective access by layoutlib, Compose tooling, and `BufferedImage` / AWT graphics paths across JDK 21–25.
