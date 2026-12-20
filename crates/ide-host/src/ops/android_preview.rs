@@ -20,7 +20,7 @@ use ide_android_preview::worker::{
     WorkerAnimationEvent, WorkerLaunchSpec, XML_RENDER_TIMEOUT,
 };
 use ide_build::android_preview::{
-    PreviewGradleModel, PreviewModelRequest, extract_preview_model, load_cached_preview_model,
+    PreviewGradleModel, PreviewModelRequest, compile_preview_module, extract_preview_model, load_cached_preview_model,
 };
 use ide_command::command;
 use ide_core::event::AndroidPreviewAnimationItem;
@@ -329,6 +329,42 @@ fn dir_has_class_files(dirs: &[PathBuf]) -> bool {
     dirs.iter().any(|d| d.is_dir() && walk(d))
 }
 
+/// RAII bottom status-bar task for Android Preview compilation, scanning, and rendering.
+struct PreviewStatusTask {
+    id: TaskId,
+    title: String,
+    sink: SharedSink,
+    _cancel: ide_core::task::CancelHandle,
+}
+
+impl PreviewStatusTask {
+    fn start(sink: SharedSink, title: String, initial_message: impl Into<String>, cancel: &CancellationToken) -> Self {
+        let id = TaskId::next();
+        let c = cancel.clone();
+        let handle = ide_core::task::on_cancel(id, move || c.cancel());
+        let task = Self { id, title, sink, _cancel: handle };
+        task.emit(Some(initial_message.into()), None, false);
+        task
+    }
+
+    fn emit(&self, message: Option<String>, fraction: Option<f32>, done: bool) {
+        self.sink.emit(IdeEvent::Task {
+            id: self.id,
+            title: self.title.clone(),
+            message,
+            fraction,
+            done,
+            cancellable: !done,
+        });
+    }
+}
+
+impl Drop for PreviewStatusTask {
+    fn drop(&mut self) {
+        self.emit(None, None, true);
+    }
+}
+
 /// Resolves (from cache or Gradle `preview-model.gradle`) external AAR `res/`, `merged_assets`,
 /// compiled `classDirs`, full classpath, and `hasUiTooling`.
 ///
@@ -344,51 +380,39 @@ fn resolve_gradle_preview_model(
         return Ok((None, false));
     };
     let cache_dir = project.build_cache_dir();
+    let cached =
+        load_cached_preview_model(&project.root, &cache_dir, &target.gradle, &target.module_path, &target.variant);
 
     if !compile
-        && let Some(cached) =
-            load_cached_preview_model(&project.root, &cache_dir, &target.gradle, &target.module_path, &target.variant)
-        && (!require_compiled_classes || dir_has_class_files(&cached.class_dirs))
+        && let Some(ref model) = cached
+        && (!require_compiled_classes || dir_has_class_files(&model.class_dirs))
     {
-        return Ok((Some(cached), false));
-    }
-
-    struct PreviewCompileTask {
-        id: TaskId,
-        title: String,
-        sink: SharedSink,
-        _cancel: ide_core::task::CancelHandle,
-    }
-
-    impl PreviewCompileTask {
-        fn start(sink: SharedSink, title: String, cancel: &CancellationToken) -> Self {
-            let id = TaskId::next();
-            let c = cancel.clone();
-            let handle = ide_core::task::on_cancel(id, move || c.cancel());
-            let task = Self { id, title, sink, _cancel: handle };
-            task.emit(Some("Starting Gradle…".into()), false);
-            task
-        }
-
-        fn emit(&self, message: Option<String>, done: bool) {
-            self.sink.emit(IdeEvent::Task {
-                id: self.id,
-                title: self.title.clone(),
-                message,
-                fraction: None,
-                done,
-                cancellable: !done,
-            });
-        }
-    }
-
-    impl Drop for PreviewCompileTask {
-        fn drop(&mut self) {
-            self.emit(None, true);
-        }
+        return Ok((cached, false));
     }
 
     let offline = false;
+    let make_req = |should_compile: bool| PreviewModelRequest {
+        project_root: &project.root,
+        build_dir: &target.build_dir,
+        cache_dir: &cache_dir,
+        gradle_command: &target.gradle.command,
+        env: &target.gradle.env,
+        module_path: &target.module_path,
+        variant: &target.variant,
+        compile: should_compile,
+        offline,
+        gradle_model: Some(&target.gradle),
+    };
+
+    let run_fast_compile = |model: &PreviewGradleModel| -> IdeResult<bool> {
+        let title = format!("Compiling Android Preview ({})", target.module_path);
+        let task = PreviewStatusTask::start(project.sink.clone(), title, "Starting Gradle…", cancel);
+        let req = make_req(true);
+        compile_preview_module(&req, model, cancel, &|msg| {
+            tracing::debug!(target: "ide_host::android_preview", "{msg}");
+            task.emit(Some(msg.to_owned()), None, false);
+        })
+    };
 
     let run_extract = |should_compile: bool| -> IdeResult<PreviewGradleModel> {
         let title = if should_compile {
@@ -396,26 +420,22 @@ fn resolve_gradle_preview_model(
         } else {
             format!("Loading Android Preview ({})", target.module_path)
         };
-        let task = PreviewCompileTask::start(project.sink.clone(), title, cancel);
-        let req = PreviewModelRequest {
-            project_root: &project.root,
-            build_dir: &target.build_dir,
-            cache_dir: &cache_dir,
-            gradle_command: &target.gradle.command,
-            env: &target.gradle.env,
-            module_path: &target.module_path,
-            variant: &target.variant,
-            compile: should_compile,
-            offline,
-            gradle_model: Some(&target.gradle),
-        };
+        let task = PreviewStatusTask::start(project.sink.clone(), title, "Starting Gradle…", cancel);
+        let req = make_req(should_compile);
         extract_preview_model(&req, cancel, &|msg| {
             tracing::debug!(target: "ide_host::android_preview", "{msg}");
-            task.emit(Some(msg.to_owned()), false);
+            task.emit(Some(msg.to_owned()), None, false);
         })
     };
 
     if compile {
+        if let Some(model) = cached
+            && !model.class_dirs.is_empty()
+            && run_fast_compile(&model)?
+            && (!require_compiled_classes || dir_has_class_files(&model.class_dirs))
+        {
+            return Ok((Some(model), true));
+        }
         let extracted = run_extract(true)?;
         return Ok((Some(extracted), true));
     }
@@ -667,6 +687,13 @@ pub async fn android_preview_list_previews(
             });
         }
 
+        let scan_task = PreviewStatusTask::start(
+            project.sink.clone(),
+            "Scanning Android Previews".into(),
+            "Indexing classpath…",
+            &cancel,
+        );
+        scan_task.emit(Some("Indexing classpath…".into()), Some(0.25), false);
         let expected_package = std::fs::read_to_string(&req.file_path).ok().and_then(|s| parse_kotlin_package(&s));
         let cp_fp = PreviewCache::fingerprint_classpath(&ctx.class_dirs, &ctx.classpath);
         let spec = WorkerLaunchSpec {
@@ -681,6 +708,7 @@ pub async fn android_preview_list_previews(
             application_id: ctx.application_id,
         };
 
+        scan_task.emit(Some("Scanning @Preview bytecode…".into()), Some(0.65), false);
         let previews = project.android_preview.list_compose_previews(
             &spec,
             &ctx.class_dirs,
@@ -786,6 +814,18 @@ pub async fn android_preview_render(
                     api_level: if req.api_level == 0 { 35 } else { req.api_level },
                 };
 
+                let file_label = req
+                    .file_path
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("layout.xml");
+                let render_task = PreviewStatusTask::start(
+                    project.sink.clone(),
+                    format!("Rendering Android Preview ({file_label})"),
+                    "Preparing resources…",
+                    &cancel,
+                );
+                render_task.emit(Some("Preparing resources…".into()), Some(0.25), false);
                 let cp_fp = PreviewCache::fingerprint_classpath(&ctx.class_dirs, &ctx.classpath);
                 let cache = PreviewCache::for_project(&data_dir, &project.root);
                 cache.ensure_dir()?;
@@ -803,11 +843,13 @@ pub async fn android_preview_render(
                     application_id: ctx.application_id,
                 };
 
+                render_task.emit(Some("Rendering XML layout…".into()), Some(0.6), false);
                 let rendered =
                     project.android_preview.render_xml(&spec, &req.file_path, &out_png, &config, req.force, &cancel)?;
                 if seq > 2 {
                     let _ = std::fs::remove_file(cache.path_for(&format!("frame-{}", seq - 2)));
                 }
+                render_task.emit(Some("Resolving view bounds…".into()), Some(0.9), false);
                 let view_infos = resolve_view_info_paths(&project.root, &req.file_path, rendered.view_infos);
                 let version = format!("render-{seq}");
 
@@ -903,6 +945,13 @@ pub async fn android_preview_render(
                     parameter_provider_index: req.parameter_provider_index.unwrap_or(0),
                 };
 
+                let render_task = PreviewStatusTask::start(
+                    project.sink.clone(),
+                    format!("Rendering Android Preview ({method})"),
+                    "Preparing classpath…",
+                    &cancel,
+                );
+                render_task.emit(Some("Preparing classpath…".into()), Some(0.25), false);
                 let cp_fp = PreviewCache::fingerprint_classpath(&ctx.class_dirs, &ctx.classpath);
                 let cache = PreviewCache::for_project(&data_dir, &project.root);
                 cache.ensure_dir()?;
@@ -923,6 +972,7 @@ pub async fn android_preview_render(
                 // Enforce the 60s Compose timeout budget (compile + render), keeping a floor for render itself.
                 let elapsed = started.elapsed();
                 let remaining = COMPOSE_RENDER_TIMEOUT.saturating_sub(elapsed).max(XML_RENDER_TIMEOUT);
+                render_task.emit(Some("Rendering Compose preview…".into()), Some(0.6), false);
                 let rendered = project.android_preview.render_compose(
                     &spec,
                     fqcn,
@@ -936,6 +986,7 @@ pub async fn android_preview_render(
                 if seq > 2 {
                     let _ = std::fs::remove_file(cache.path_for(&format!("frame-{}", seq - 2)));
                 }
+                render_task.emit(Some("Resolving view bounds…".into()), Some(0.9), false);
                 let view_infos = resolve_view_info_paths(&project.root, &req.file_path, rendered.view_infos);
                 let version = format!("render-{seq}");
 
@@ -1060,6 +1111,18 @@ pub async fn android_preview_session_start(
             parameter_provider_index: req.parameter_provider_index.unwrap_or(0),
         };
 
+        let session_title = if req.animation_clock {
+            format!("Starting Animation Preview ({method})")
+        } else {
+            format!("Starting Interactive Preview ({method})")
+        };
+        let session_task = PreviewStatusTask::start(
+            project.sink.clone(),
+            session_title,
+            "Preparing classpath…",
+            &cancel,
+        );
+        session_task.emit(Some("Preparing classpath…".into()), Some(0.25), false);
         let cp_fp = PreviewCache::fingerprint_classpath(&ctx.class_dirs, &ctx.classpath);
         let spec = WorkerLaunchSpec {
             java: jdk.java,
@@ -1104,6 +1167,7 @@ pub async fn android_preview_session_start(
 
         let elapsed = started.elapsed();
         let remaining = COMPOSE_RENDER_TIMEOUT.saturating_sub(elapsed).max(XML_RENDER_TIMEOUT);
+        session_task.emit(Some("Launching live session…".into()), Some(0.65), false);
         project.android_preview.start_interactive_session(
             &spec,
             fqcn,
