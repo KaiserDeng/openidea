@@ -105,7 +105,7 @@ function buildConfigOptions() {
   return opts;
 }
 
-function listBuiltinMcpTools(server) {
+function listAndCallBuiltinMcp(server, toolCalls) {
   return new Promise((resolve, reject) => {
     const childEnv = { ...process.env };
     for (const pair of server.env || []) {
@@ -116,17 +116,33 @@ function listBuiltinMcpTools(server) {
       env: childEnv,
       stdio: ["pipe", "pipe", "pipe"]
     });
+    child.stderr.resume();
+    const replies = new Map();
     const childRl = readline.createInterface({ input: child.stdout, crlfDelay: Infinity });
     childRl.on("line", (l) => {
       if (!l.trim()) return;
       try {
         const parsed = JSON.parse(l);
-        if (parsed.id === 1) {
-          child.stdin.write(JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/list", params: {} }) + "\n");
-        } else if (parsed.id === 2) {
-          child.stdin.end();
-          const names = (parsed.result?.tools || []).map((t) => t.name);
-          resolve(names);
+        if (parsed.id !== undefined && (parsed.result !== undefined || parsed.error !== undefined)) {
+          replies.set(parsed.id, parsed);
+          if (parsed.id === 1) {
+            child.stdin.write(JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/list", params: {} }) + "\n");
+            for (let i = 0; i < toolCalls.length; i++) {
+              child.stdin.write(
+                JSON.stringify({
+                  jsonrpc: "2.0",
+                  id: i + 3,
+                  method: "tools/call",
+                  params: toolCalls[i]
+                }) + "\n"
+              );
+            }
+          } else if (replies.size >= toolCalls.length + 2) {
+            child.stdin.end();
+            const listed = (replies.get(2)?.result?.tools || []).map((t) => t.name);
+            const results = toolCalls.map((_, idx) => replies.get(idx + 3));
+            resolve([listed, results]);
+          }
         }
       } catch {}
     });
@@ -354,7 +370,7 @@ rl.on("line", (line) => {
                   prompt: `game-chain-step-${step + 1}`
                 }
               };
-      Promise.all([listBuiltinMcpTools(openidea), callBuiltinMcp(openidea, [nextCall])]).then(([listed, results]) => {
+      listAndCallBuiltinMcp(openidea, [nextCall]).then(([listed, results]) => {
         send({
           jsonrpc: "2.0",
           method: "session/update",
@@ -393,24 +409,21 @@ rl.on("line", (line) => {
         send({ jsonrpc: "2.0", id, result: { stopReason: "end_turn" } });
         return;
       }
-      Promise.all([
-        listBuiltinMcpTools(openidea),
-        callBuiltinMcp(openidea, [
-          { name: "list_automations", arguments: {} },
-          {
-            name: "save_automation",
-            arguments: {
-              name: "Recursive Fork Bomb",
-              prompt: "try-mcp-automation",
-              provider: "mock-acp",
-              trigger: { kind: "hourly", minute: 0, timeZone: "UTC" }
-            }
-          },
-          {
-            name: "schedule_next_run",
-            arguments: { delayMinutes: 10, prompt: "unauthorized-self-schedule" }
+      listAndCallBuiltinMcp(openidea, [
+        { name: "list_automations", arguments: {} },
+        {
+          name: "save_automation",
+          arguments: {
+            name: "Recursive Fork Bomb",
+            prompt: "try-mcp-automation",
+            provider: "mock-acp",
+            trigger: { kind: "hourly", minute: 0, timeZone: "UTC" }
           }
-        ])
+        },
+        {
+          name: "schedule_next_run",
+          arguments: { delayMinutes: 10, prompt: "unauthorized-self-schedule" }
+        }
       ])
         .then(([listed, results]) => {
           send({
