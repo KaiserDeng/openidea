@@ -473,8 +473,12 @@ public final class BridgeHost {
                 ScreenRound.NOTROUND,
                 false);
 
+        // A fresh private loader per Compose render: Compose static singletons
+        // (GlobalSnapshotManager, AndroidUiDispatcher.Main) are bound to the loader that first
+        // loaded them, so a new loader gives every render a clean composition and lets the
+        // previous render's Compose classes be collected when the loader closes.
         ProjectClassLoader renderClassLoader = isCompose
-                ? new ProjectClassLoader(classpath, BridgeHost.class.getClassLoader())
+                ? ProjectClassLoader.create(classpath, rClassRegistry, BridgeHost.class.getClassLoader())
                 : projectClassLoader;
         try {
             PreviewLayoutlibCallback callback = new PreviewLayoutlibCallback(
