@@ -95,6 +95,9 @@ pub struct Project {
     backend_scan: Arc<Mutex<()>>,
     /// Set by a Retry that dropped repositories, until a scan updates the metadata watches.
     repos_retried: Arc<AtomicBool>,
+    /// True once the initial background `scan_repositories` pass has completed so `ide-agent`
+    /// can safely reuse `self.repos` instead of re-walking the filesystem.
+    repos_scanned: Arc<AtomicBool>,
     /// Folders with a working-copy marker that a scan did not make roots (svn missing, a format
     /// it cannot read), with the marker's time then: saving files there does not scan again
     /// until the marker or the svn settings change.
@@ -824,6 +827,7 @@ impl Host {
         let vcs_providers: Arc<[Arc<dyn BackendProvider>]> = providers.into();
         let backend_scan: Arc<Mutex<()>> = Arc::default();
         let repos_retried: Arc<AtomicBool> = Arc::default();
+        let repos_scanned: Arc<AtomicBool> = Arc::default();
         let unresolved_markers: Arc<Mutex<HashMap<PathBuf, Option<std::time::SystemTime>>>> = Arc::default();
         for repo in repos.read().all() {
             repo.set_execution_allowed(trusted.load(Ordering::Acquire));
@@ -1242,7 +1246,7 @@ impl Host {
             let (root, repos, settings, sink) = (root.clone(), repos.clone(), settings.clone(), sink.clone());
             let (build_cache, git_metadata) = (build_cache.clone(), git_metadata.clone());
             let (backends, providers, trust) = (backends.clone(), vcs_providers.clone(), trusted.clone());
-            let (scan, retried) = (backend_scan.clone(), repos_retried.clone());
+            let (scan, retried, scanned) = (backend_scan.clone(), repos_retried.clone(), repos_scanned.clone());
             let trusted = trusted.load(Ordering::Acquire);
             if let Err(error) = std::thread::Builder::new().name("openidea-vcs-roots".into()).spawn(move || {
                 scan_repositories(
@@ -1255,6 +1259,7 @@ impl Host {
                     trusted,
                     &retried,
                 );
+                scanned.store(true, Ordering::Release);
                 let backend_scan =
                     BackendScan { backends: &backends, providers: &providers, lock: &scan, trusted: &trust };
                 backend_scan.run(&root, &settings, &sink, &build_cache);
@@ -1311,6 +1316,7 @@ impl Host {
             vcs_providers,
             backend_scan,
             repos_retried,
+            repos_scanned,
             unresolved_markers,
             svn,
             external_log_repos: RwLock::default(),
@@ -1405,6 +1411,18 @@ impl Host {
             project.agents.set_git_executable_hook(Arc::new(move || weak.upgrade()?.git_executable()));
             let weak = Arc::downgrade(&project);
             project.agents.set_git_enabled_hook(Arc::new(move || weak.upgrade().is_some_and(|p| p.git_enabled())));
+            let weak = Arc::downgrade(&project);
+            let canon_root = dunce::canonicalize(&project.root).unwrap_or_else(|_| project.root.clone());
+            project.agents.set_repos_hook(Arc::new(move |cwd| {
+                let p = weak.upgrade()?;
+                if !p.repos_scanned.load(Ordering::Acquire) {
+                    return None;
+                }
+                let same = cwd == p.root
+                    || cwd == canon_root
+                    || dunce::canonicalize(cwd).ok().as_deref() == Some(canon_root.as_path());
+                same.then(|| p.repos())
+            }));
         }
         project.agents.set_skills_policy_hook(self.make_skills_policy_hook(
             project.settings.clone(),
@@ -1837,6 +1855,7 @@ impl Host {
             vcs_providers: Arc::new([]),
             backend_scan: Arc::default(),
             repos_retried: Arc::default(),
+            repos_scanned: Arc::default(),
             unresolved_markers: Arc::default(),
             svn: None,
             external_log_repos: RwLock::default(),
@@ -2332,6 +2351,7 @@ impl Project {
             self.is_trusted(),
             &self.repos_retried,
         );
+        self.repos_scanned.store(true, Ordering::Release);
         self.refresh_backends();
     }
 
