@@ -160,7 +160,7 @@
 .zoomControls {
   display: inline-flex;
   align-items: center;
-  gap: 2px;
+  gap: var(--space-0-5);
   padding: 1px 3px;
   border-radius: var(--radius-control);
   border: 1px solid var(--border);

@@ -66,13 +66,17 @@ public final class FrameStreamServer implements AutoCloseable {
     }
 
     private static final String BOUNDARY = "openideaframe";
-    /** Origins of the OpenIDEA app itself; everything else is treated as a foreign page. */
-    private static final java.util.Set<String> ALLOWED_ORIGINS = java.util.Set.of(
+    /**
+     * Origins of the OpenIDEA app itself. The dev build serves the UI from a random Vite port,
+     * so loopback origins are matched by host rather than by an exact list; the per-session
+     * token is what actually authorizes a request, and a foreign page cannot read it.
+     */
+    private static final java.util.regex.Pattern LOOPBACK_ORIGIN = java.util.regex.Pattern.compile(
+            "https?://(localhost|127\\.0\\.0\\.1)(:\\d+)?");
+    private static final java.util.Set<String> APP_ORIGINS = java.util.Set.of(
             "tauri://localhost",
             "http://tauri.localhost",
-            "https://tauri.localhost",
-            "http://localhost:1420",
-            "http://127.0.0.1:1420");
+            "https://tauri.localhost");
     private final HttpServer server;
     private final java.util.concurrent.ExecutorService executor;
     private final String loopbackHost;
@@ -219,18 +223,38 @@ public final class FrameStreamServer implements AutoCloseable {
         return presented != null && token.equals(presented);
     }
 
+    private static boolean isAppOrigin(String origin) {
+        return APP_ORIGINS.contains(origin) || LOOPBACK_ORIGIN.matcher(origin).matches();
+    }
+
     /** Echoes only the app's own origins; other pages get no CORS grant at all. */
     private static void applyCors(HttpExchange ex) {
         String origin = header(ex, "Origin");
-        if (origin != null && ALLOWED_ORIGINS.contains(origin)) {
+        if (origin != null && isAppOrigin(origin)) {
             ex.getResponseHeaders().set("Access-Control-Allow-Origin", origin);
             ex.getResponseHeaders().set("Vary", "Origin");
             ex.getResponseHeaders().set("Access-Control-Allow-Headers", "X-Preview-Token, Authorization");
+            ex.getResponseHeaders().set("Access-Control-Allow-Methods", "GET, OPTIONS");
+            ex.getResponseHeaders().set("Access-Control-Max-Age", "600");
         }
         ex.getResponseHeaders().set("Cache-Control", "no-store");
     }
 
+    /** Answers the preflight a cross-origin `fetch` with an `X-Preview-Token` header sends. */
+    private void handlePreflight(HttpExchange ex) throws IOException {
+        try {
+            applyCors(ex);
+            ex.sendResponseHeaders(204, -1);
+        } finally {
+            ex.close();
+        }
+    }
+
     private void handleSingleFrame(HttpExchange ex) throws IOException {
+        if ("OPTIONS".equalsIgnoreCase(ex.getRequestMethod())) {
+            handlePreflight(ex);
+            return;
+        }
         try {
             applyCors(ex);
             if (!isAuthorized(ex)) {
@@ -273,6 +297,10 @@ public final class FrameStreamServer implements AutoCloseable {
     }
 
     private void handleStream(HttpExchange ex) throws IOException {
+        if ("OPTIONS".equalsIgnoreCase(ex.getRequestMethod())) {
+            handlePreflight(ex);
+            return;
+        }
         try {
             applyCors(ex);
             if (!isAuthorized(ex)) {
