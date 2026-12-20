@@ -70,11 +70,11 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
-it("defaults to Hosts when no projects are saved and never guesses which same-named peer to connect to", () => {
+it("shows inline hosts when no projects are saved and never guesses which same-named peer to connect to", () => {
   const first = { ...desktop, connected: false };
   const other = { ...first, id: "8765432190" };
   const { onConnect } = home({ hosts: [first, other, server], workspaces: [] });
-  expect(screen.getByRole("tab", { name: /Hosts/ })).toHaveAttribute("aria-selected", "true");
+  expect(screen.queryByRole("tablist")).toBeNull();
   expect(screen.getByText("Paired Computers")).toBeVisible();
   expect(screen.getByText("Direct Connections")).toBeVisible();
   expect(onConnect).not.toHaveBeenCalled();
@@ -82,20 +82,18 @@ it("defaults to Hosts when no projects are saved and never guesses which same-na
   expect(onConnect).toHaveBeenCalledExactlyOnceWith(other);
 });
 
-it("offers projects for a live desktop and Connect for a disconnected host on the Hosts tab", () => {
+it("offers projects for a live desktop and Connect for a disconnected host when no projects are saved", () => {
   const peer = { ...desktop, connected: true };
-  const { onConnect, onFolder } = home({
+  const { onConnect } = home({
     hosts: [peer, server],
     workspaces: [],
   });
   expect(screen.getByRole("button", { name: "Connect to Orbit" })).toBeVisible();
   fireEvent.click(screen.getByRole("button", { name: "Projects on Studio" }));
   expect(onConnect).toHaveBeenCalledExactlyOnceWith(peer);
-  fireEvent.click(screen.getByRole("button", { name: "Open folder on Orbit" }));
-  expect(onFolder).toHaveBeenCalledExactlyOnceWith(server);
 });
 
-it("shows local, bridged remote and direct projects in the project-first Projects tab with 1-tap host chips", () => {
+it("shows local, bridged remote and direct projects with 1-tap host chips and contextual host strip (no Hosts tab)", () => {
   const viaP2p: Workspace = {
     ...studio,
     key: "thinkpad-app",
@@ -106,8 +104,12 @@ it("shows local, bridged remote and direct projects in the project-first Project
     displayPath: "/work/app",
     open: false,
   };
-  const { onConnect, onOpen, onAllow } = home({ workspaces: [studio, orbit, via, viaP2p] });
-  expect(screen.getByRole("tab", { name: /Projects/ })).toHaveAttribute("aria-selected", "true");
+  const onSyncHost = vi.fn();
+  const { onConnect, onOpen, onAllow, onFolder } = home({
+    workspaces: [studio, orbit, via, viaP2p],
+    onSyncHost,
+  });
+  expect(screen.queryByRole("tablist")).toBeNull();
 
   const localRow = screen.getByRole("button", { name: /Open app on Studio/ });
   const bridgedRow = screen.getByRole("button", { name: /Open app on Lab via Studio/ });
@@ -129,26 +131,36 @@ it("shows local, bridged remote and direct projects in the project-first Project
   expect(bridgedP2pRow.querySelector('[data-remote-hops="iroh->iroh"]')).not.toBeNull();
   expect(bridgedP2pRow.querySelector("[data-remote-hop]")).not.toBeNull();
 
-  // 1-tap host chip filters projects without opening a modal.
+  // No contextual host strip while "All" is selected across multiple hosts.
+  expect(screen.queryByRole("button", { name: "Host details for Orbit" })).toBeNull();
+
+  // 1-tap host chip filters projects and reveals the contextual host strip for that host.
   const chips = within(screen.getByRole("group", { name: "Filter hosts" }));
   fireEvent.click(chips.getByRole("button", { name: "Orbit" }));
   expect(screen.getByRole("button", { name: /Open app on Orbit/ })).toBeVisible();
   expect(screen.queryByRole("button", { name: /Open app on Studio/ })).toBeNull();
-  fireEvent.click(chips.getByRole("button", { name: "All" }));
 
+  // Disconnected host strip offers Connect, Open Folder, and Host details.
+  fireEvent.click(screen.getByRole("button", { name: "Connect to Orbit" }));
+  expect(onSyncHost).toHaveBeenCalledExactlyOnceWith(server);
+  fireEvent.click(screen.getByRole("button", { name: "Open folder on Orbit" }));
+  expect(onFolder).toHaveBeenCalledExactlyOnceWith(server);
+
+  // Connected host strip offers Refresh, Open Folder, and Host details.
+  fireEvent.click(chips.getByRole("button", { name: "Studio" }));
+  fireEvent.click(screen.getByRole("button", { name: "Refresh Studio" }));
+  expect(onSyncHost).toHaveBeenLastCalledWith(desktop);
+  fireEvent.click(screen.getByRole("button", { name: "Host details for Studio" }));
+  fireEvent.click(within(screen.getByRole("dialog")).getByRole("button", { name: /Projects/ }));
+  expect(onConnect).toHaveBeenCalledExactlyOnceWith(desktop);
+
+  fireEvent.click(chips.getByRole("button", { name: "All" }));
   fireEvent.click(screen.getByRole("button", { name: /Open app on Lab via Studio/ }));
   expect(onOpen).toHaveBeenCalledExactlyOnceWith(via);
-  expect(onConnect).not.toHaveBeenCalled();
 
   fireEvent.click(screen.getByRole("button", { name: /Actions for app on Lab via Studio/ }));
   fireEvent.click(screen.getByRole("menuitem", { name: "Connect without Studio" }));
   expect(onAllow).toHaveBeenCalledExactlyOnceWith(via);
-
-  // Switch to Hosts tab to manage host details and open projects browser.
-  fireEvent.click(screen.getByRole("tab", { name: /Hosts/ }));
-  fireEvent.click(screen.getByRole("button", { name: "Host details for Studio" }));
-  fireEvent.click(within(screen.getByRole("dialog")).getByRole("button", { name: /Projects/ }));
-  expect(onConnect).toHaveBeenCalledExactlyOnceWith(desktop);
 });
 
 it("deduplicates bridged and direct P2P routes to the same endpoint and exposes the alternate in the row menu", () => {
@@ -202,7 +214,6 @@ it("shows both hops, offers direct access to the right remote, and can rename or
   const { onRename, onForget, onAllow, onConnect } = home({
     hosts: [peer],
     workspaces: [studio, via],
-    initialTab: "hosts",
   });
   const details = () => fireEvent.click(screen.getByRole("button", { name: "Host details for Studio" }));
   details();

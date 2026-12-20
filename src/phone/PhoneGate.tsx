@@ -62,7 +62,6 @@ import {
   transportOf,
   WorkspaceHome,
   workspaceLabel,
-  type HomeTab,
 } from "./WorkspaceViews";
 import styles from "./PhoneGate.module.css";
 
@@ -71,8 +70,9 @@ type HostScreen = {
   host: PhoneHost;
   session: PhoneSession;
   offline?: boolean;
+  fromHome?: boolean;
 };
-type Screen = { kind: "loading" } | { kind: "home"; tab?: HomeTab } | { kind: "add" } | HostScreen;
+type Screen = { kind: "loading" } | { kind: "home"; hostId?: string } | { kind: "add" } | HostScreen;
 
 type Operation = { message: string; retry: () => void; host?: PhoneHost; error?: string; initializing?: boolean };
 type PhoneEvent = { connection: number; view: number | null; event: IdeEvent };
@@ -140,12 +140,12 @@ export function PhoneGate({
     if (id === statusId.current) update(withHosts(history.current, status));
     return status;
   };
-  const home = (tab?: HomeTab) => {
+  const home = (hostId?: string) => {
     clearLongPress();
     setQuickMenu(false);
     setOperation(undefined);
     setCovered(true);
-    setScreen({ kind: "home", tab });
+    setScreen({ kind: "home", hostId });
   };
   const workbench = () => {
     setQuickMenu(false);
@@ -196,9 +196,18 @@ export function PhoneGate({
       return phoneConnect(hostId, true);
     }
   }
-  const selectHost = async (host: PhoneHost, kind: HostScreen["kind"] = "projects", connected?: PhoneSession) => {
+  const selectHost = async (
+    host: PhoneHost,
+    kind: HostScreen["kind"] = "projects",
+    connected?: PhoneSession,
+    fromHome = false,
+  ) => {
     const id = ++attempt.current;
-    const request = { message: tx`Connecting to ${host.name}…`, host, retry: () => void selectHost(host, kind) };
+    const request = {
+      message: tx`Connecting to ${host.name}…`,
+      host,
+      retry: () => void selectHost(host, kind, undefined, fromHome),
+    };
     if (!connected && !host.connected) setOperation(request);
     try {
       if (!navigator.onLine) throw new Error(tx("Server disconnected"));
@@ -221,9 +230,33 @@ export function PhoneGate({
       if (projects && rid === refreshId.current && history.current.hosts.some((h) => h.id === session.id)) {
         updateNames(refreshProjects(history.current, session, projects, new Set(windows.live.keys())));
       }
-      setScreen({ kind, host: { ...target, home: session.home }, session });
+      setScreen({ kind, host: { ...target, home: session.home }, session, fromHome });
       setOperation(undefined);
       setCovered(true);
+    } catch (e) {
+      if (id === attempt.current) setOperation({ ...request, error: phoneError(e) });
+    }
+  };
+  const syncHost = async (host: PhoneHost) => {
+    const id = ++attempt.current;
+    const request = { message: tx`Connecting to ${host.name}…`, host, retry: () => void syncHost(host) };
+    setOperation(request);
+    try {
+      if (!navigator.onLine) throw new Error(tx("Server disconnected"));
+      const session = await connectSaved(host.id, id);
+      if (!session || id !== attempt.current) return;
+      if (session.id !== host.id) throw new Error(tx("The host identity changed."));
+      await syncStatus();
+      if (id !== attempt.current) return;
+      const target = hostFor(session.id);
+      if (!target) throw new Error(tx("This connection is no longer saved."));
+      const rid = ++refreshId.current;
+      const projects = await listProjects(target, session);
+      if (id !== attempt.current) return;
+      if (rid === refreshId.current && history.current.hosts.some((h) => h.id === session.id)) {
+        updateNames(refreshProjects(history.current, session, projects, new Set(windows.live.keys())));
+      }
+      setOperation(undefined);
     } catch (e) {
       if (id === attempt.current) setOperation({ ...request, error: phoneError(e) });
     }
@@ -419,7 +452,7 @@ export function PhoneGate({
         ...c,
         entries: c.entries.map((e) => (e.key === workspace.key || sameRoute(e, workspace) ? { ...e, open: false } : e)),
       });
-      if (view && active === view) home("projects");
+      if (view && active === view) home();
     } catch (e) {
       maybeEditorService()?.cancelClose?.();
       await showError(tx("Close Project"), phoneError(e));
@@ -484,7 +517,7 @@ export function PhoneGate({
       for (const view of windows.live.values()) if (view.workspace.hostId === host.id) windows.remove(view);
       if (useActiveWorkspace.getState().previous?.hostId === host.id) useActiveWorkspace.setState({ previous: null });
       const next = update(forgetHost(history.current, host.id));
-      if (next.hosts.length) home("hosts");
+      if (next.hosts.length) home();
       else {
         setScreen({ kind: "add" });
         setOperation(undefined);
@@ -686,7 +719,7 @@ export function PhoneGate({
       recovering.leave();
       return;
     }
-    home("projects");
+    home();
     if (windows.current) {
       const { session } = windows.current;
       const host = hostFor(session.id);
@@ -755,9 +788,12 @@ export function PhoneGate({
       return;
     }
     if (screen.kind === "folder") {
-      setScreen({ ...screen, kind: "projects" });
+      if (screen.fromHome) home(screen.host.id);
+      else setScreen({ ...screen, kind: "projects" });
+    } else if (screen.kind === "projects") {
+      home(screen.host.id);
     } else if (screen.kind === "home" && current) workbench();
-    else home("hosts");
+    else home();
   }
   const onBack = useEffectEvent(() => {
     if (!showing) return false;
@@ -966,16 +1002,17 @@ export function PhoneGate({
             {screen.kind === "loading" && <PhoneBrand loading />}
             {screen.kind === "home" && (
               <WorkspaceHome
-                key={screen.tab ?? "auto"}
+                key={screen.hostId ?? "all"}
                 hosts={catalog.hosts}
                 workspaces={workspaces}
                 workspaceGroups={workspaceGroups}
                 current={current}
                 previous={previous}
-                initialTab={screen.tab}
+                initialHostId={screen.hostId}
                 onBack={current && !visible ? workbench : undefined}
                 onConnect={(host) => void selectHost(host)}
-                onFolder={(host) => void selectHost(host, "folder")}
+                onSyncHost={(host) => void syncHost(host)}
+                onFolder={(host) => void selectHost(host, "folder", undefined, true)}
                 onForget={forget}
                 onOpen={open}
                 onCloseProject={(w) => void closeWorkspace(w)}
@@ -987,7 +1024,7 @@ export function PhoneGate({
               />
             )}
             {screen.kind === "add" && (
-              <AddConnection onCancel={catalog.hosts.length ? () => home("hosts") : undefined} onConnected={paired} />
+              <AddConnection onCancel={catalog.hosts.length ? () => home() : undefined} onConnected={paired} />
             )}
             {screen.kind === "projects" && (
               <HostProjects

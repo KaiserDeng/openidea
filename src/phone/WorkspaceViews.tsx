@@ -37,15 +37,13 @@ import { canonicalizeWorkspaces, type WorkspaceGroup } from "./catalog";
 import gate from "./PhoneGate.module.css";
 import styles from "./WorkspaceViews.module.css";
 
-export type HomeTab = "projects" | "hosts";
-
 interface HomeProps {
   hosts: readonly PhoneHost[];
   workspaces: readonly Workspace[];
   workspaceGroups?: readonly WorkspaceGroup[];
   current?: Workspace | null;
   previous?: Workspace | null;
-  initialTab?: HomeTab;
+  initialHostId?: string;
   onBack?: () => void;
   onOpen: (w: Workspace) => void;
   onCloseProject?: (w: Workspace) => void;
@@ -53,6 +51,7 @@ interface HomeProps {
   onRemove: (w: Workspace, alternates?: readonly Workspace[]) => void;
   onAdd: () => void;
   onConnect: (host: PhoneHost) => void;
+  onSyncHost?: (host: PhoneHost) => void;
   onForget: (host: PhoneHost) => void;
   onRename: (host: PhoneHost, name: string) => void;
   onAllow: (w: Workspace) => void;
@@ -694,24 +693,120 @@ function matchesWorkspace(group: WorkspaceGroup, target?: Workspace | null) {
   );
 }
 
-function ProjectsView({
-  hosts,
-  groups,
-  current,
-  previous,
-  onBack,
-  onOpen,
-  onCloseProject,
-  onPin,
-  onRemove,
-  onAllow,
-  onShowHosts,
-}: HomeProps & { groups: readonly WorkspaceGroup[]; onShowHosts: () => void }) {
+function HostStrip({
+  host,
+  label,
+  showName,
+  online,
+  onSync,
+  onFolder,
+  onDetails,
+}: {
+  host: PhoneHost;
+  label: string;
+  showName: boolean;
+  online: boolean;
+  onSync: () => void;
+  onFolder: () => void;
+  onDetails: () => void;
+}) {
+  const t = useTx();
+  const status = connection(host, online, true);
+  const tone = !online || !host.connected ? "neutral" : host.relayed ? "warning" : "success";
+  return (
+    <div className={styles.hostStrip} data-host-strip="">
+      <div className={styles.hostStripInfo}>
+        {showName && (
+          <span className={styles.hostStripName} title={label}>
+            <bdi>{label}</bdi>
+          </span>
+        )}
+        <span className={styles.meta}>
+          <span aria-hidden="true">
+            <Badge dot tone={tone}>
+              {status}
+            </Badge>
+          </span>
+          <span className={styles.ellipsis}>{[transportName(host.transport), status].join(" · ")}</span>
+        </span>
+      </div>
+      <div className={styles.hostStripActions}>
+        {host.connected ? (
+          <IconButton
+            className={styles.stripIcon}
+            icon="refresh"
+            iconSize={18}
+            disabled={!online}
+            title={t`Refresh ${label}`}
+            onClick={onSync}
+          />
+        ) : (
+          <Button
+            variant="ghost"
+            className={styles.stripAction}
+            disabled={!online}
+            aria-label={t`Connect to ${label}`}
+            onClick={onSync}
+          >
+            Connect
+          </Button>
+        )}
+        <IconButton
+          className={styles.stripIcon}
+          icon="folder-open"
+          iconSize={18}
+          disabled={!online}
+          title={t`Open folder on ${label}`}
+          onClick={onFolder}
+        />
+        <IconButton
+          className={styles.stripIcon}
+          icon="more"
+          iconSize={18}
+          title={t`Host details for ${label}`}
+          aria-haspopup="dialog"
+          onClick={onDetails}
+        />
+      </div>
+    </div>
+  );
+}
+
+function ProjectsView(props: HomeProps & { groups: readonly WorkspaceGroup[] }) {
+  const {
+    hosts,
+    workspaces,
+    groups,
+    current,
+    previous,
+    initialHostId,
+    onBack,
+    onOpen,
+    onCloseProject,
+    onPin,
+    onRemove,
+    onAllow,
+    onConnect,
+    onSyncHost,
+    onFolder,
+  } = props;
   const t = useTx();
   const online = useOnline();
   const [query, setQuery] = useState("");
-  const [hostFilter, setHostFilter] = useState<string>();
+  const [hostFilter, setHostFilter] = useState<string | undefined>(initialHostId);
   const [revealed, setRevealed] = useState<string>();
+  const [detailsHostId, setDetailsHostId] = useState<string>();
+  const chipPress = useRef<{ timer: number; x: number; y: number; fired: boolean; cleanup: () => void } | null>(null);
+  const suppressChipClick = useRef(false);
+
+  const clearChipPress = () => {
+    if (chipPress.current) {
+      window.clearTimeout(chipPress.current.timer);
+      chipPress.current.cleanup();
+      chipPress.current = null;
+    }
+  };
+  useEffect(() => () => clearChipPress(), []);
 
   const allGroups = useMemo(() => {
     if (!current || groups.some((g) => matchesWorkspace(g, current))) return groups;
@@ -720,6 +815,8 @@ function ProjectsView({
 
   const activeFilter = hostFilter && hosts.some((h) => h.id === hostFilter) ? hostFilter : undefined;
   const hostMap = useMemo(() => new Map(hosts.map((h) => [h.id, h])), [hosts]);
+  const focusedHost = activeFilter ? hostMap.get(activeFilter) : hosts.length === 1 ? hosts[0] : undefined;
+  const detailsHost = detailsHostId ? hostMap.get(detailsHostId) : undefined;
   const labels = useMemo(
     () =>
       hostLabels(
@@ -755,6 +852,7 @@ function ProjectsView({
   const openSet = useMemo(() => new Set(openGroups), [openGroups]);
   const pinnedGroups = useMemo(() => visible.filter((g) => !openSet.has(g) && g.primary.pinned), [visible, openSet]);
   const recentGroups = useMemo(() => visible.filter((g) => !openSet.has(g) && !g.primary.pinned), [visible, openSet]);
+  const sync = onSyncHost ?? onConnect;
 
   const renderGroup = (g: WorkspaceGroup, isOpenSection: boolean) => {
     const w = g.primary;
@@ -794,11 +892,11 @@ function ProjectsView({
     );
   };
 
+  const focusedLabel = focusedHost ? (labels.get(focusedHost.id) ?? focusedHost.name) : "";
+
   return (
     <div className={styles.page} onKeyDown={navigateRows}>
-      {(allGroups.length > 0 || query.length > 0) && (
-        <Search label="Search projects or hosts" query={query} setQuery={setQuery} />
-      )}
+      <Search label="Search projects or hosts" query={query} setQuery={setQuery} />
       {hosts.length > 1 && (
         <div className={styles.hostChips} role="group" aria-label={t("Filter hosts")}>
           <button
@@ -822,7 +920,47 @@ function ProjectsView({
                 type="button"
                 className={clsx(styles.chip, active && styles.chipActive)}
                 aria-pressed={active}
+                onPointerDown={(e) => {
+                  if (e.pointerType === "mouse" && e.button !== 0) return;
+                  clearChipPress();
+                  const onEnd = () => {
+                    const fired = chipPress.current?.fired;
+                    clearChipPress();
+                    if (fired) suppressChipClick.current = true;
+                  };
+                  const cleanup = () => {
+                    window.removeEventListener("pointerup", onEnd, true);
+                    window.removeEventListener("pointercancel", onEnd, true);
+                  };
+                  window.addEventListener("pointerup", onEnd, true);
+                  window.addEventListener("pointercancel", onEnd, true);
+                  const press = {
+                    x: e.clientX,
+                    y: e.clientY,
+                    fired: false,
+                    cleanup,
+                    timer: window.setTimeout(() => {
+                      press.fired = true;
+                      setDetailsHostId(h.id);
+                    }, 450),
+                  };
+                  chipPress.current = press;
+                }}
+                onPointerMove={(e) => {
+                  const lp = chipPress.current;
+                  if (lp && Math.hypot(e.clientX - lp.x, e.clientY - lp.y) > 8) clearChipPress();
+                }}
+                onContextMenu={(e) => {
+                  e.preventDefault();
+                  clearChipPress();
+                  setDetailsHostId(h.id);
+                }}
                 onClick={() => {
+                  clearChipPress();
+                  if (suppressChipClick.current) {
+                    suppressChipClick.current = false;
+                    return;
+                  }
                   setHostFilter(active ? undefined : h.id);
                   setRevealed(undefined);
                 }}
@@ -833,6 +971,17 @@ function ProjectsView({
             );
           })}
         </div>
+      )}
+      {focusedHost && (
+        <HostStrip
+          host={focusedHost}
+          label={focusedLabel}
+          showName={hosts.length === 1}
+          online={online}
+          onSync={() => sync(focusedHost)}
+          onFolder={() => onFolder(focusedHost)}
+          onDetails={() => setDetailsHostId(focusedHost.id)}
+        />
       )}
       <div className={styles.list} onScroll={() => setRevealed(undefined)}>
         {openGroups.length > 0 && (
@@ -865,16 +1014,45 @@ function ProjectsView({
         )}
         {!visible.length && (
           <EmptyState
-            title={query || activeFilter ? "No matching projects" : "No recent projects"}
-            actions={!query && !activeFilter && hosts.length > 0 && <Button onClick={onShowHosts}>Hosts</Button>}
+            title={
+              query
+                ? "No matching projects"
+                : focusedHost
+                  ? t`No recent projects on ${focusedLabel}`
+                  : "No recent projects"
+            }
+            actions={
+              !query &&
+              focusedHost &&
+              online &&
+              (focusedHost.connected ? (
+                <Button variant="primary" icon="folder-open" onClick={() => onFolder(focusedHost)}>
+                  Open Folder
+                </Button>
+              ) : (
+                <Button variant="primary" onClick={() => sync(focusedHost)}>
+                  Connect
+                </Button>
+              ))
+            }
           />
         )}
       </div>
+      {detailsHost && (
+        <HostDetails
+          host={detailsHost}
+          label={labels.get(detailsHost.id) ?? detailsHost.name}
+          projects={workspaces.filter((w) => w.hostId === detailsHost.id)}
+          online={online}
+          actions={props}
+          onDismiss={() => setDetailsHostId(undefined)}
+        />
+      )}
     </div>
   );
 }
 
-function HostCard({
+function HostRow({
   host,
   labels,
   projects,
@@ -921,7 +1099,7 @@ function HostCard({
 
   const hostAction = host.connected && online ? t`Projects on ${label}` : t`Connect to ${label}`;
   return (
-    <div className={styles.hostCard}>
+    <div className={styles.hostRow}>
       <div
         ref={slider}
         className={styles.group}
@@ -986,26 +1164,6 @@ function HostCard({
           }}
         >
           <T>Delete</T>
-        </button>
-      </div>
-      <div className={styles.hostActions}>
-        <button
-          type="button"
-          className={styles.hostAction}
-          aria-label={t`Browse projects on ${label}`}
-          onClick={() => actions.onConnect(host)}
-        >
-          <Icon name="folder" size={15} />
-          <T>Projects</T>
-        </button>
-        <button
-          type="button"
-          className={styles.hostAction}
-          aria-label={t`Open folder on ${label}`}
-          onClick={() => actions.onFolder(host)}
-        >
-          <Icon name="folder-open" size={15} />
-          <T>Open Folder</T>
         </button>
       </div>
       {details && (
@@ -1075,7 +1233,7 @@ function Hosts(actions: HomeProps) {
               <section key={label} className={styles.hostSection}>
                 <h2 className={styles.section}>{label}</h2>
                 {group.map(({ host, projects }) => (
-                  <HostCard
+                  <HostRow
                     key={host.id}
                     labels={labels}
                     host={host}
@@ -1098,20 +1256,12 @@ function Hosts(actions: HomeProps) {
 }
 
 export function WorkspaceHome(props: HomeProps) {
-  const { hosts, workspaces, workspaceGroups, current, initialTab, onBack, onAdd } = props;
-  const t = useTx();
+  const { hosts, workspaces, workspaceGroups, current, onBack, onAdd } = props;
   const groups = useMemo(
     () => workspaceGroups ?? canonicalizeWorkspaces(workspaces, hosts, current),
     [workspaceGroups, workspaces, hosts, current],
   );
   const hasProjects = groups.length > 0 || !!current;
-  const [selectedTab, setSelectedTab] = useState<HomeTab | undefined>(initialTab);
-  const tab: HomeTab = selectedTab ?? (hasProjects ? "projects" : "hosts");
-  const openCount = useMemo(() => {
-    let count = groups.filter((g) => g.primary.open || matchesWorkspace(g, current)).length;
-    if (current && !groups.some((g) => matchesWorkspace(g, current))) count++;
-    return count;
-  }, [groups, current]);
 
   return (
     <div className={styles.home}>
@@ -1123,36 +1273,8 @@ export function WorkspaceHome(props: HomeProps) {
         </h1>
         <IconButton className={styles.addButton} icon="plus" iconSize={20} title="Add Connection" onClick={onAdd} />
       </header>
-      <div className={styles.segmentWrap}>
-        <div className={styles.segments} role="tablist" aria-label={t("Workspaces")}>
-          <button
-            type="button"
-            role="tab"
-            aria-selected={tab === "projects"}
-            className={styles.segment}
-            onClick={() => setSelectedTab("projects")}
-          >
-            <T>Projects</T>
-            {openCount > 0 && <span className={styles.segCount}>{openCount}</span>}
-          </button>
-          <button
-            type="button"
-            role="tab"
-            aria-selected={tab === "hosts"}
-            className={styles.segment}
-            onClick={() => setSelectedTab("hosts")}
-          >
-            <T>Hosts</T>
-            {hosts.length > 0 && <span className={styles.segCount}>{hosts.length}</span>}
-          </button>
-        </div>
-      </div>
       <main className={clsx(mobile.pages, styles.island)}>
-        {tab === "projects" ? (
-          <ProjectsView {...props} groups={groups} onShowHosts={() => setSelectedTab("hosts")} />
-        ) : (
-          <Hosts {...props} />
-        )}
+        {hasProjects ? <ProjectsView {...props} groups={groups} /> : <Hosts {...props} />}
       </main>
     </div>
   );

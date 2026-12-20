@@ -333,8 +333,8 @@ it("jumps directly to unified Workspaces Home with warm Back return and supports
   const pill = screen.getByRole("button", { name: /app · Studio · P2P/ });
   fireEvent.click(pill);
   expect(screen.queryByRole("dialog", { name: "Switch Project" })).toBeNull();
+  expect(screen.queryByRole("tablist")).toBeNull();
   expect(screen.getByRole("heading", { name: "Workspaces" })).toBeVisible();
-  expect(screen.getByRole("tab", { name: /Projects/ })).toHaveAttribute("aria-selected", "true");
 
   // Returning via Back keeps the active workbench warm without remounting or losing unsent draft text.
   fireEvent.click(screen.getByRole("button", { name: "Back" }));

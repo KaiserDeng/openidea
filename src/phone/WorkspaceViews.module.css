@@ -43,66 +43,6 @@
   color: var(--link);
   --icon-color: currentColor;
 }
-.segmentWrap {
-  flex: none;
-  padding: 0 var(--space-3) var(--space-2);
-}
-.segments {
-  display: flex;
-  gap: var(--space-1);
-  padding: 3px;
-  border-radius: var(--radius-popup);
-  background: color-mix(in srgb, var(--fg-muted) 14%, transparent);
-}
-.segment {
-  position: relative;
-  flex: 1;
-  min-width: 0;
-  min-height: 36px;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  gap: var(--space-1-5);
-  padding: 0 var(--space-2);
-  border: 0;
-  border-radius: calc(var(--radius-popup) - 2px);
-  background: transparent;
-  color: var(--fg-secondary);
-  font-size: var(--fs-ui);
-  font-weight: 600;
-  transition:
-    background-color var(--dur-fast) var(--ease),
-    color var(--dur-fast) var(--ease);
-}
-.segment::after {
-  content: "";
-  position: absolute;
-  inset: calc(-1 * max(0px, (var(--phone-hit, 44px) - 36px) / 2)) 0;
-}
-.segment[aria-selected="true"] {
-  background: var(--bg-island);
-  color: var(--fg-strong);
-  box-shadow: 0 1px 3px color-mix(in srgb, var(--fg-strong) 14%, transparent);
-}
-.segCount {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  min-width: 20px;
-  height: 18px;
-  padding-inline: var(--space-1-5);
-  border-radius: 999px;
-  background: color-mix(in srgb, var(--fg-muted) 16%, transparent);
-  color: var(--fg-secondary);
-  font-size: var(--fs-tiny);
-  font-weight: 600;
-  font-variant-numeric: tabular-nums;
-  line-height: 1;
-}
-.segment[aria-selected="true"] .segCount {
-  background: color-mix(in srgb, var(--accent) 14%, transparent);
-  color: var(--link);
-}
 .buttons button {
   flex-shrink: 1;
   min-height: var(--h-button);
@@ -186,9 +126,59 @@
 .chipDot[data-tone="warning"] {
   background: var(--warning);
 }
+.hostStrip {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: var(--space-1);
+  min-height: calc(var(--phone-hit, 44px) + var(--space-1));
+  padding: var(--space-0-5) var(--space-1-5) var(--space-0-5) var(--space-4);
+  border-bottom: 1px solid var(--border);
+  background: color-mix(in srgb, var(--bg-frame) 48%, var(--bg-island));
+}
+.hostStripInfo {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-0-5);
+}
+.hostStripName {
+  font-size: var(--fs-ui);
+  font-weight: 600;
+  color: var(--fg-strong);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.hostStripActions {
+  flex: none;
+  display: flex;
+  align-items: center;
+}
+.stripIcon {
+  width: var(--phone-hit, 44px);
+  height: var(--phone-hit, 44px);
+}
+.stripAction {
+  min-width: var(--phone-hit, 44px);
+  min-height: var(--phone-hit, 44px);
+  padding-inline: var(--space-2);
+  color: var(--link);
+  font-size: var(--fs-small);
+  font-weight: 600;
+}
 .search {
   flex: 1;
   --h-field: 38px;
+}
+.search button {
+  position: relative;
+}
+.search button::after {
+  content: "";
+  position: absolute;
+  inset: -7px;
 }
 .search input,
 .field input {
@@ -423,38 +413,8 @@
   font-size: 15px;
   font-weight: 500;
 }
-.hostCard {
-  margin: var(--space-2) var(--space-3);
-  border: 1px solid var(--border);
-  border-radius: var(--island-radius);
-  background: var(--bg-island);
-  overflow: hidden;
-}
-.hostActions {
-  display: flex;
+.hostRow + .hostRow {
   border-top: 1px solid var(--border);
-  background: color-mix(in srgb, var(--bg-frame) 45%, var(--bg-island));
-}
-.hostAction {
-  flex: 1;
-  min-width: 0;
-  min-height: var(--phone-hit, 44px);
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  gap: var(--space-1-5);
-  padding: 0 var(--space-2);
-  color: var(--fg-secondary);
-  font-size: var(--fs-small);
-  font-weight: 550;
-  --icon-color: currentColor;
-  transition: background-color var(--dur-fast) var(--ease);
-}
-.hostAction + .hostAction {
-  border-left: 1px solid var(--border);
-}
-.hostAction:active {
-  background: var(--bg-hover);
 }
 .group {
   /* Let the native scroller distinguish a horizontal swipe from a vertical list scroll. */
@@ -550,9 +510,7 @@
   margin-left: auto;
 }
 @media (prefers-reduced-motion: reduce) {
-  .segment,
-  .chip,
-  .hostAction {
+  .chip {
     transition: none;
   }
 }
@@ -712,17 +670,7 @@
 :is(.open, .host, .command):not(:disabled):active {
   background: var(--bg-tree-hover);
 }
-:is(
-  .open,
-  .host,
-  .deleteConnection,
-  .command,
-  .segment,
-  .chip,
-  .hostAction,
-  .sheet button,
-  .details button
-):focus-visible {
+:is(.open, .host, .deleteConnection, .command, .chip, .stripAction, .sheet button, .details button):focus-visible {
   outline: 2px solid var(--focus-ring);
   outline-offset: -2px;
 }
