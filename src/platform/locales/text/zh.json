@@ -14957,7 +14957,6 @@
   "Refresh {label}": "刷新 {label}",
   "All Workspaces": "所有工作区",
   "Switch to {name}": "切换到 {name}",
-  "Route via {via}": "通过 {via} 路由",
   "Open directly on {hostName}": "直接在 {hostName} 上打开",
   "Open folder on {label}": "打开 {label} 上的文件夹"
 }

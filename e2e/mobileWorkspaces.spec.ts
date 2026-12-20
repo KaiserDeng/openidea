@@ -569,9 +569,10 @@ test("a desktop grant and a direct route to the same verified checkout share a p
   await widget(page, /release-kit/).tap();
   await expect(page.getByRole("heading", { name: "Workspaces" })).toBeVisible();
   await expect(button(page, /Open release-kit/)).toHaveCount(1);
-  // Alternate bridged route is tucked inside the row menu rather than duplicated in the list.
+  // Already directly connected: don't offer downgrading back through the desktop.
   await button(page, /Actions for release-kit on Orbit VM/).tap();
-  await expect(page.getByRole("menuitem", { name: "Route via Studio Mac" })).toBeVisible();
+  await expect(page.getByRole("menuitem", { name: "Pin", exact: true })).toBeVisible();
+  await expect(page.getByRole("menuitem", { name: /Route via/ })).toHaveCount(0);
   await page.keyboard.press("Escape");
   await button(page, "Back").tap();
   await button(page, /Agents/).tap();

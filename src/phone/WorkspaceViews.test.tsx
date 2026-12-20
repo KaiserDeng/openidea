@@ -163,7 +163,7 @@ it("shows local, bridged remote and direct projects with 1-tap host chips and co
   expect(onAllow).toHaveBeenCalledExactlyOnceWith(via);
 });
 
-it("deduplicates bridged and direct P2P routes to the same endpoint and exposes the alternate in the row menu", () => {
+it("deduplicates bridged and direct P2P routes, hiding desktop downgrade while offering direct upgrade", () => {
   const peerId = "ab".repeat(32);
   const directPeer: PhoneHost = { id: peerId, name: "Orbit", transport: "iroh", host: true };
   const directCopy = projectAt(directPeer, "/work/checkout-api");
@@ -186,14 +186,32 @@ it("deduplicates bridged and direct P2P routes to the same endpoint and exposes 
   fireEvent.click(row);
   expect(onOpen).toHaveBeenCalledWith(expect.objectContaining({ hostId: peerId, path: "/work/checkout-api" }));
 
-  // Alternate bridged route and Close Project live cleanly inside the row menu.
+  // Already direct: never offer downgrading back through the desktop, while Close Project still works.
   fireEvent.click(screen.getByRole("button", { name: /Actions for checkout-api on Orbit/ }));
-  fireEvent.click(screen.getByRole("menuitem", { name: "Route via Studio" }));
-  expect(onOpen).toHaveBeenLastCalledWith(bridgedCopy);
-
-  fireEvent.click(screen.getByRole("button", { name: /Actions for checkout-api on Orbit/ }));
+  expect(screen.queryByRole("menuitem", { name: /Route via/ })).toBeNull();
   fireEvent.click(screen.getByRole("menuitem", { name: "Close Project…" }));
   expect(onCloseProject).toHaveBeenCalledExactlyOnceWith(bridgedCopy);
+});
+
+it("offers Open directly on a bridged active project when a direct P2P host is already saved", () => {
+  const peerId = "ab".repeat(32);
+  const directPeer: PhoneHost = { id: peerId, name: "Orbit", transport: "iroh", host: true };
+  const directCopy = projectAt(directPeer, "/work/checkout-api");
+  const bridgedCopy: Workspace = {
+    ...projectAt(desktop, `iroh://${peerId}/work/checkout-api`),
+    hostName: "Orbit",
+    open: true,
+  };
+  const { onOpen } = home({
+    hosts: [desktop, directPeer],
+    workspaces: [bridgedCopy, directCopy],
+    current: bridgedCopy,
+  });
+
+  fireEvent.click(screen.getByRole("button", { name: /Actions for checkout-api on Orbit via Studio/ }));
+  expect(screen.queryByRole("menuitem", { name: /Connect without/ })).toBeNull();
+  fireEvent.click(screen.getByRole("menuitem", { name: "Open directly on Orbit" }));
+  expect(onOpen).toHaveBeenCalledExactlyOnceWith(directCopy);
 });
 
 it("shows Back button and Current marker when opened from a warm project, and returns without reopening", () => {

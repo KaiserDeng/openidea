@@ -8147,7 +8147,6 @@
   "Refresh {label}": "Refresh {label}",
   "All Workspaces": "All Workspaces",
   "Switch to {name}": "Switch to {name}",
-  "Route via {via}": "Route via {via}",
   "Open directly on {hostName}": "Open directly on {hostName}",
   "Open folder on {label}": "Open folder on {label}"
 }

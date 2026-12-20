@@ -465,9 +465,7 @@ export function ProjectRow(
   if (onPin) items.push({ label: w.pinned ? "Unpin" : "Pin", icon: "pin", run: onPin });
   if (onOpenAlternate) {
     for (const alt of alternates) {
-      if (alt.via) {
-        items.push({ label: t`Route via ${alt.via}`, icon: "remote-hop", run: () => onOpenAlternate(alt) });
-      } else {
+      if (!alt.via) {
         items.push({
           label: t`Open directly on ${alt.hostName}`,
           icon: alt.transport === "iroh" ? "p2p" : "remote",
