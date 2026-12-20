@@ -19,7 +19,7 @@ pub const PREVIEW_JVM_ARGS: &[&str] = &[
     // cap heap, metaspace, and JIT tier (C1-only avoids ~100 MiB of C2 CodeCache and speeds up
     // cold starts), and aggressively return idle heap pages back to the OS between renders.
     "-Xms32m",
-    "-Xmx512m",
+    "-Xmx1024m",
     "-XX:MaxMetaspaceSize=256m",
     "-XX:TieredStopAtLevel=1",
     "-XX:+UseG1GC",

@@ -55,6 +55,7 @@ public final class AnimationSupport implements AnimationHook.Listener, AutoClose
     private final Map<Integer, String> identityToId = new ConcurrentHashMap<>();
     private volatile Object primaryClock;
     private volatile Object attachedAdapter;
+    private volatile boolean toolingOverridesDirty = true;
 
     public AnimationSupport(EventSink eventSink) {
         this.eventSink = eventSink;
@@ -79,6 +80,7 @@ public final class AnimationSupport implements AnimationHook.Listener, AutoClose
         TrackedAnimation tracked = new TrackedAnimation(id, label, type, states, animation, clock);
         identityToId.put(identity, id);
         byId.put(id, tracked);
+        toolingOverridesDirty = true;
 
         if (eventSink != null) {
             eventSink.onAnimationSubscribed(tracked, getMaxDurationMs());
@@ -91,6 +93,7 @@ public final class AnimationSupport implements AnimationHook.Listener, AutoClose
         String id = identityToId.remove(identity);
         if (id != null) {
             byId.remove(id);
+            toolingOverridesDirty = true;
             if (eventSink != null) {
                 eventSink.onAnimationUnsubscribed(id);
             }
@@ -110,6 +113,7 @@ public final class AnimationSupport implements AnimationHook.Listener, AutoClose
             return;
         }
         attachedAdapter = adapter;
+        toolingOverridesDirty = true;
         Object clock = readClockFromAdapter(adapter);
         if (clock != null) {
             this.primaryClock = clock;
@@ -124,6 +128,9 @@ public final class AnimationSupport implements AnimationHook.Listener, AutoClose
      * state so scrubbing the clock actually updates the composed value.
      */
     private void attachTrackedToolingOverrides() {
+        if (!toolingOverridesDirty) {
+            return;
+        }
         Object adapter = attachedAdapter;
         if (adapter == null || byId.isEmpty()) {
             return;
@@ -161,6 +168,7 @@ public final class AnimationSupport implements AnimationHook.Listener, AutoClose
                 Object group = asTree.invoke(null, data);
                 attachInGroup(group, toolingState);
             }
+            toolingOverridesDirty = false;
         } catch (Throwable ignored) {
         }
     }

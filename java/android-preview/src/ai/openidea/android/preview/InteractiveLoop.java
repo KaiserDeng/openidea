@@ -114,7 +114,7 @@ public final class InteractiveLoop implements AutoCloseable {
             s.setElapsedFrameTimeNanos(focusElapsed);
             s.executeCallbacks(focusNow);
             s.render();
-            animationSupport.attachSession(s);
+            s.execute(() -> animationSupport.attachSession(s));
             return captureAndPublish(true);
         });
         if (startAutoPump) {
@@ -244,18 +244,15 @@ public final class InteractiveLoop implements AutoCloseable {
         pausePump();
         return runOnRenderThread(() -> {
             long targetNanos = TimeUnit.MILLISECONDS.toNanos(Math.max(0L, timeMs));
-            animationSupport.setClockTimeMs(animationId, timeMs);
+            session.execute(() -> animationSupport.setClockTimeMs(animationId, timeMs));
             elapsedNanos.set(targetNanos);
             long nowNanos = bootNanos + targetNanos;
             session.setSystemTimeNanos(nowNanos);
             session.setElapsedFrameTimeNanos(targetNanos);
-            // Apply the animation-clock state change through Compose's frame/recomposition pipeline.
-            for (int frame = 0; frame < 4; frame++) {
-                long frameNow = nowNanos + frame * 16_666_667L;
-                session.setSystemTimeNanos(frameNow);
-                session.executeCallbacks(frameNow);
-                session.render();
-            }
+            // One executeCallbacks + render pass is enough to apply the clock seek without
+            // saturating the single render thread at 4x cost during 30fps playback.
+            session.executeCallbacks(nowNanos);
+            session.render();
             return captureAndPublish(true);
         });
     }
@@ -796,6 +793,10 @@ public final class InteractiveLoop implements AutoCloseable {
                 RenderSession s = session;
                 session = null;
                 if (s != null) {
+                    try {
+                        s.releaseRender();
+                    } catch (Throwable ignored) {
+                    }
                     try {
                         s.dispose();
                     } catch (Throwable ignored) {

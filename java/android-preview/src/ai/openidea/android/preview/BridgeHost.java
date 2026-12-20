@@ -462,6 +462,7 @@ public final class BridgeHost {
             int apiLevel,
             boolean isCompose) throws Exception {
         Density density = ResourceSystem.closestDensity(densityDpi);
+        stopInteractiveSession();
         HardwareConfig hw = new HardwareConfig(
                 widthPx,
                 heightPx,
@@ -555,6 +556,10 @@ public final class BridgeHost {
                     return new RenderCapture(renderedImg, viewInfos);
                 } finally {
                     if (session != null) {
+                        try {
+                            session.releaseRender();
+                        } catch (Throwable ignored) {
+                        }
                         try {
                             session.dispose();
                         } catch (Throwable ignored) {

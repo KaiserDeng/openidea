@@ -36,8 +36,8 @@ pub const COMPOSE_RENDER_TIMEOUT: Duration = Duration::from_secs(60);
 /// Number of completed renders after which the worker recycles cleanly.
 pub const MAX_RENDERS_BEFORE_RECYCLE: u32 = 50;
 
-/// Resident memory ceiling (768 MiB) after which the worker recycles cleanly.
-pub const MAX_RSS_MB_BEFORE_RECYCLE: u64 = 768;
+/// Resident memory ceiling (1280 MiB) after which the worker recycles cleanly.
+pub const MAX_RSS_MB_BEFORE_RECYCLE: u64 = 1280;
 
 /// Idle duration after which a parked resident worker (with no active interactive session)
 /// shuts down cleanly so idle RAM drops back to 0 MiB.

@@ -279,6 +279,12 @@ export function AndroidPreviewPane({
   const widthPx = landscape ? device.heightPx : device.widthPx;
   const heightPx = landscape ? device.widthPx : device.heightPx;
   const densityNum = Number(density) || device.density;
+  // Cap preview render DPI to 240 (1.5x) unless zoomed past 100%, cutting Skia/PNG/RGBA
+  // memory and bandwidth ~3x on 420–480 dpi presets while keeping dp layout identical.
+  const renderDensity = staticZoom !== "fit" && staticZoom > 1 ? densityNum : Math.min(densityNum, 240);
+  const liveDensity = Math.min(densityNum, 240);
+  const renderWidthPx = Math.max(64, Math.round((widthPx * renderDensity) / densityNum));
+  const renderHeightPx = Math.max(64, Math.round((heightPx * renderDensity) / densityNum));
   const fontScaleNum = Number(fontScale) || 1.0;
 
   const selectedPreview = useMemo(
@@ -317,8 +323,8 @@ export function AndroidPreviewPane({
     readyToWork && (!isCompose || (!listing && !missingUiTooling && selectedPreview !== null)),
   );
   const renderKey = isCompose
-    ? `${path}|compose|${selectedPreview?.id ?? ""}|${composeWidthDp ?? "wrap"}x${composeHeightDp ?? "wrap"}|${densityNum}|${night}|${locale}|${fontScaleNum}|${theme}|${renderTrigger.seq}`
-    : `${path}|xml|${widthPx}x${heightPx}|${densityNum}|${night}|${locale}|${theme}|${renderTrigger.seq}`;
+    ? `${path}|compose|${selectedPreview?.id ?? ""}|${composeWidthDp ?? "wrap"}x${composeHeightDp ?? "wrap"}|${renderDensity}|${night}|${locale}|${fontScaleNum}|${theme}|${renderTrigger.seq}`
+    : `${path}|xml|${renderWidthPx}x${renderHeightPx}|${renderDensity}|${night}|${locale}|${theme}|${renderTrigger.seq}`;
   const rendering = !isLiveSession && readyToRender && settledRender?.key !== renderKey;
   const busy = listing || rendering || sessionLoading;
   const renderError =
@@ -570,9 +576,9 @@ export function AndroidPreviewPane({
       ? {
           filePath: path,
           kind: "compose" as const,
-          widthPx,
-          heightPx,
-          density: densityNum,
+          widthPx: renderWidthPx,
+          heightPx: renderHeightPx,
+          density: renderDensity,
           night,
           locale,
           theme: theme === "auto" ? null : theme,
@@ -596,9 +602,9 @@ export function AndroidPreviewPane({
       : {
           filePath: path,
           kind: "xml" as const,
-          widthPx,
-          heightPx,
-          density: densityNum,
+          widthPx: renderWidthPx,
+          heightPx: renderHeightPx,
+          density: renderDensity,
           night,
           locale,
           theme: theme === "auto" ? null : theme,
@@ -620,9 +626,14 @@ export function AndroidPreviewPane({
           compile: false,
         };
 
-    call(commands.androidPreviewRender(request, payload))
+    void sessionChainRef.current
+      .catch(() => {})
+      .then(() => {
+        if (!live) return null;
+        return call(commands.androidPreviewRender(request, payload));
+      })
       .then((res) => {
-        if (!live) return;
+        if (!live || !res) return;
         setRendered(res);
         setImageError(null);
         setSettledRender({ key: renderKey, error: null });
@@ -657,11 +668,11 @@ export function AndroidPreviewPane({
     isCompose,
     selectedPreview,
     path,
-    widthPx,
-    heightPx,
+    renderWidthPx,
+    renderHeightPx,
     composeWidthDp,
     composeHeightDp,
-    densityNum,
+    renderDensity,
     night,
     locale,
     fontScaleNum,
@@ -701,7 +712,7 @@ export function AndroidPreviewPane({
             method: selected.method,
             widthDp: composeWidthDp,
             heightDp: composeHeightDp,
-            density: densityNum,
+            density: liveDensity,
             night,
             locale,
             fontScale: fontScaleNum,
@@ -780,7 +791,7 @@ export function AndroidPreviewPane({
     path,
     composeWidthDp,
     composeHeightDp,
-    densityNum,
+    liveDensity,
     night,
     locale,
     fontScaleNum,
@@ -964,18 +975,36 @@ export function AndroidPreviewPane({
     const clamped = Math.max(0, Math.round(nextTimeMs));
     setClockTimeMs(clamped);
     clockTimeRef.current = clamped;
-    if (!isTauri()) return;
+    if (!isTauri() || sessionModeRef.current !== "animation") return;
     if (clockInFlightRef.current) {
       pendingClockTimeRef.current = clamped;
       return;
     }
     const sendSeek = (targetMs: number) => {
+      if (sessionModeRef.current !== "animation") {
+        pendingClockTimeRef.current = null;
+        return;
+      }
       clockInFlightRef.current = true;
       call(commands.androidPreviewSetClockTime(null, targetMs))
         .then((info) => {
-          setSessionInfo(info);
+          if (sessionModeRef.current !== "animation") return;
+          // Only update sessionInfo when tracked animations or duration actually changed;
+          // replacing the object on every frame tears down the playback timer and re-renders the whole pane.
+          setSessionInfo((prev) => {
+            if (
+              prev &&
+              prev.streamUrl === info.streamUrl &&
+              prev.maxDurationMs === info.maxDurationMs &&
+              prev.animations.length === info.animations.length
+            ) {
+              return prev;
+            }
+            return info;
+          });
         })
         .catch((e: unknown) => {
+          if (sessionModeRef.current !== "animation") return;
           setSessionError(errorMessage(e));
         })
         .finally(() => {
@@ -992,32 +1021,34 @@ export function AndroidPreviewPane({
   }, []);
 
   const handleUpdateAnimationStates = useCallback((animationId: string, fromState: string, toState: string) => {
-    if (!isTauri()) return;
+    if (!isTauri() || sessionModeRef.current !== "animation") return;
     call(commands.androidPreviewUpdateAnimationStates(animationId, fromState, toState))
       .then((info) => {
+        if (sessionModeRef.current !== "animation") return;
         setSessionInfo(info);
       })
       .catch((e: unknown) => {
+        if (sessionModeRef.current !== "animation") return;
         setSessionError(errorMessage(e));
       });
   }, []);
 
   // Playback loop for Animation Preview (~30fps serialized against in-flight clock seeks).
+  const animMaxDurationMs = sessionInfo?.maxDurationMs ?? 0;
   useEffect(() => {
-    if (sessionMode !== "animation" || !animPlaying || !sessionInfo || sessionInfo.maxDurationMs <= 0) {
+    if (sessionMode !== "animation" || !animPlaying || animMaxDurationMs <= 0) {
       return;
     }
-    const maxMs = sessionInfo.maxDurationMs;
     const speedFactor = Number(animSpeed) || 1;
     const tickMs = 33;
     const timer = setInterval(() => {
       if (clockInFlightRef.current) return;
       const next = clockTimeRef.current + Math.max(1, Math.round(tickMs * speedFactor));
-      if (next > maxMs) {
+      if (next > animMaxDurationMs) {
         if (animLoop) {
           handleSeekClock(0);
         } else {
-          handleSeekClock(maxMs);
+          handleSeekClock(animMaxDurationMs);
           setAnimPlaying(false);
         }
       } else {
@@ -1025,7 +1056,7 @@ export function AndroidPreviewPane({
       }
     }, tickMs);
     return () => clearInterval(timer);
-  }, [sessionMode, animPlaying, animLoop, animSpeed, sessionInfo, handleSeekClock]);
+  }, [sessionMode, animPlaying, animLoop, animSpeed, animMaxDurationMs, handleSeekClock]);
 
   // Pointer input to the live session: `move` is throttled and coalesced while a touch request
   // is in flight (only the newest position is kept); down/up/cancel are serialized so `up` never
@@ -1935,7 +1966,7 @@ export function AndroidPreviewPane({
                         style={
                           staticZoom !== "fit" && rendered && rendered.width > 0
                             ? {
-                                width: `${Math.max(40, Math.round((rendered.width / Math.max(1, densityNum / 160)) * staticZoom))}px`,
+                                width: `${Math.max(40, Math.round((rendered.width / Math.max(1, renderDensity / 160)) * staticZoom))}px`,
                                 maxWidth: "none",
                                 maxHeight: "none",
                               }

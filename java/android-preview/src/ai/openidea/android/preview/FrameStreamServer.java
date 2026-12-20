@@ -11,10 +11,12 @@ import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
 import java.security.SecureRandom;
+import java.util.Arrays;
 import java.util.HexFormat;
 import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.concurrent.locks.ReentrantLock;
 import javax.imageio.ImageIO;
 
 /**
@@ -39,15 +41,22 @@ public final class FrameStreamServer implements AutoCloseable {
         public final long pixelHash;
         /** Raw RGBA8888 pixels, row-major, {@code width * height * 4} bytes. */
         public final byte[] pixels;
+        /** Optional ring-slot lock held while readers transmit {@link #pixels}. */
+        final ReentrantLock bufferLock;
 
         private volatile byte[] pngBytes;
 
         public FrameSnapshot(long seq, int width, int height, long pixelHash, byte[] pixels) {
+            this(seq, width, height, pixelHash, pixels, null);
+        }
+
+        FrameSnapshot(long seq, int width, int height, long pixelHash, byte[] pixels, ReentrantLock bufferLock) {
             this.seq = seq;
             this.width = width;
             this.height = height;
             this.pixelHash = pixelHash;
             this.pixels = pixels;
+            this.bufferLock = bufferLock;
         }
 
         /** Lazily encodes the PNG only when a legacy PNG endpoint is actually requested. */
@@ -58,7 +67,16 @@ public final class FrameStreamServer implements AutoCloseable {
             }
             synchronized (this) {
                 if (pngBytes == null) {
-                    pngBytes = encodePng(pixels, width, height);
+                    if (bufferLock != null) {
+                        bufferLock.lock();
+                        try {
+                            pngBytes = encodePng(pixels, width, height);
+                        } finally {
+                            bufferLock.unlock();
+                        }
+                    } else {
+                        pngBytes = encodePng(pixels, width, height);
+                    }
                 }
                 return pngBytes;
             }
@@ -66,6 +84,9 @@ public final class FrameStreamServer implements AutoCloseable {
     }
 
     private static final String BOUNDARY = "openideaframe";
+    private static final int RING_SLOTS = 3;
+    private static final long KEEPALIVE_INTERVAL_NANOS = 10_000_000_000L;
+    private static final byte[] KEEPALIVE_LINE = "P\n".getBytes(StandardCharsets.US_ASCII);
     /**
      * Origins of the OpenIDEA app itself. The dev build serves the UI from a random Vite port,
      * so loopback origins are matched by host rather than by an exact list; the per-session
@@ -85,9 +106,16 @@ public final class FrameStreamServer implements AutoCloseable {
     private final AtomicLong seq = new AtomicLong(0);
     private final AtomicReference<FrameSnapshot> latest = new AtomicReference<>();
     private final Object frameMonitor = new Object();
+    private final byte[][] rgbaRing = new byte[RING_SLOTS][];
+    private final ReentrantLock[] ringLocks = new ReentrantLock[RING_SLOTS];
+    private int ringCursor = 0;
+    private int[] argbScratch;
     private volatile boolean closed;
 
     public FrameStreamServer(int requestedPort) throws IOException {
+        for (int i = 0; i < RING_SLOTS; i++) {
+            ringLocks[i] = new ReentrantLock();
+        }
         byte[] raw = new byte[16];
         new SecureRandom().nextBytes(raw);
         this.token = HexFormat.of().formatHex(raw);
@@ -137,12 +165,41 @@ public final class FrameStreamServer implements AutoCloseable {
     }
 
     public FrameSnapshot publish(BufferedImage image, long pixelHash) throws IOException {
-        FrameSnapshot snap = new FrameSnapshot(
-                seq.incrementAndGet(),
-                image.getWidth(),
-                image.getHeight(),
-                pixelHash,
-                toRgba(image));
+        int w = image.getWidth();
+        int h = image.getHeight();
+        int byteLen = w * h * 4;
+
+        // Pick an unlocked ring slot to reuse its RGBA byte[] without blocking on slow HTTP readers.
+        int chosenSlot = -1;
+        for (int attempt = 0; attempt < RING_SLOTS; attempt++) {
+            int idx = (ringCursor + attempt) % RING_SLOTS;
+            if (ringLocks[idx].tryLock()) {
+                chosenSlot = idx;
+                ringCursor = (idx + 1) % RING_SLOTS;
+                break;
+            }
+        }
+
+        FrameSnapshot snap;
+        if (chosenSlot >= 0) {
+            ReentrantLock slotLock = ringLocks[chosenSlot];
+            try {
+                byte[] buf = rgbaRing[chosenSlot];
+                if (buf == null || buf.length != byteLen) {
+                    buf = new byte[byteLen];
+                    rgbaRing[chosenSlot] = buf;
+                }
+                toRgba(image, buf);
+                snap = new FrameSnapshot(seq.incrementAndGet(), w, h, pixelHash, buf, slotLock);
+            } finally {
+                slotLock.unlock();
+            }
+        } else {
+            byte[] buf = new byte[byteLen];
+            toRgba(image, buf);
+            snap = new FrameSnapshot(seq.incrementAndGet(), w, h, pixelHash, buf, null);
+        }
+
         latest.set(snap);
         synchronized (frameMonitor) {
             frameMonitor.notifyAll();
@@ -150,7 +207,7 @@ public final class FrameStreamServer implements AutoCloseable {
         return snap;
     }
 
-    private static byte[] toRgba(BufferedImage image) {
+    private void toRgba(BufferedImage image, byte[] out) {
         int w = image.getWidth();
         int h = image.getHeight();
         int count = w * h;
@@ -162,10 +219,12 @@ public final class FrameStreamServer implements AutoCloseable {
             }
         }
         if (argb == null) {
-            argb = new int[count];
+            if (argbScratch == null || argbScratch.length != count) {
+                argbScratch = new int[count];
+            }
+            argb = argbScratch;
             image.getRGB(0, 0, w, h, argb, 0, w);
         }
-        byte[] out = new byte[count * 4];
         int j = 0;
         for (int i = 0; i < count; i++) {
             int p = argb[i];
@@ -174,7 +233,6 @@ public final class FrameStreamServer implements AutoCloseable {
             out[j++] = (byte) p;
             out[j++] = (byte) (p >>> 24);
         }
-        return out;
     }
 
     private static byte[] encodePng(byte[] rgba, int w, int h) throws IOException {
@@ -276,9 +334,18 @@ public final class FrameStreamServer implements AutoCloseable {
                 ex.getResponseHeaders().set("Content-Type", "application/octet-stream");
                 ex.getResponseHeaders().set("X-Frame-Width", Integer.toString(snap.width));
                 ex.getResponseHeaders().set("X-Frame-Height", Integer.toString(snap.height));
-                ex.sendResponseHeaders(200, snap.pixels.length);
-                try (OutputStream os = ex.getResponseBody()) {
-                    os.write(snap.pixels);
+                if (snap.bufferLock != null) {
+                    snap.bufferLock.lock();
+                }
+                try {
+                    ex.sendResponseHeaders(200, snap.pixels.length);
+                    try (OutputStream os = ex.getResponseBody()) {
+                        os.write(snap.pixels);
+                    }
+                } finally {
+                    if (snap.bufferLock != null) {
+                        snap.bufferLock.unlock();
+                    }
                 }
                 return;
             }
@@ -331,9 +398,15 @@ public final class FrameStreamServer implements AutoCloseable {
         ex.sendResponseHeaders(200, 0);
         OutputStream os = ex.getResponseBody();
         long lastSentSeq = -1;
+        long lastWriteNanos = System.nanoTime();
         while (!closed) {
             FrameSnapshot snap = latest.get();
             if (snap == null || snap.seq == lastSentSeq) {
+                if (System.nanoTime() - lastWriteNanos >= KEEPALIVE_INTERVAL_NANOS) {
+                    os.write(KEEPALIVE_LINE);
+                    os.flush();
+                    lastWriteNanos = System.nanoTime();
+                }
                 synchronized (frameMonitor) {
                     if (closed) {
                         break;
@@ -347,12 +420,22 @@ public final class FrameStreamServer implements AutoCloseable {
                 }
                 continue;
             }
-            byte[] header = ("F " + snap.seq + " " + snap.width + " " + snap.height + "\n")
-                    .getBytes(StandardCharsets.US_ASCII);
-            os.write(header);
-            os.write(snap.pixels);
-            os.flush();
+            if (snap.bufferLock != null) {
+                snap.bufferLock.lock();
+            }
+            try {
+                byte[] header = ("F " + snap.seq + " " + snap.width + " " + snap.height + "\n")
+                        .getBytes(StandardCharsets.US_ASCII);
+                os.write(header);
+                os.write(snap.pixels);
+                os.flush();
+            } finally {
+                if (snap.bufferLock != null) {
+                    snap.bufferLock.unlock();
+                }
+            }
             lastSentSeq = snap.seq;
+            lastWriteNanos = System.nanoTime();
         }
     }
 
@@ -411,5 +494,7 @@ public final class FrameStreamServer implements AutoCloseable {
         } catch (Throwable ignored) {
         }
         executor.shutdownNow();
+        Arrays.fill(rgbaRing, null);
+        argbScratch = null;
     }
 }
