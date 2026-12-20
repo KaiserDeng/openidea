@@ -326,7 +326,7 @@ public final class ComposeSession {
         session.setElapsedFrameTimeNanos(0L);
 
         Result lastResult = session.getResult();
-        for (int frame = 0; frame < 3; frame++) {
+        for (int frame = 0; frame < 5; frame++) {
             long elapsed = frame * frameStepNanos;
             session.setSystemTimeNanos(bootNanos + elapsed);
             session.setElapsedFrameTimeNanos(elapsed);

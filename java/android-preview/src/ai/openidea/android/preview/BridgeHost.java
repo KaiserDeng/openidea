@@ -473,102 +473,114 @@ public final class BridgeHost {
                 ScreenRound.NOTROUND,
                 false);
 
-        PreviewLayoutlibCallback callback = new PreviewLayoutlibCallback(
-                bridge, projectClassLoader, rClassRegistry, log, applicationId);
-        int sdk = apiLevel > 0 ? apiLevel : 35;
-        SessionParams params = new SessionParams(
-                parser,
-                renderingMode,
-                this,
-                hw,
-                resolver,
-                callback,
-                24,
-                sdk,
-                log);
-        params.setAssetRepository(new AssetRepositoryImpl(assetDirs));
-        if (!showSystemUi) {
-            params.setForceNoDecor();
-        }
-        params.setFontScale(fontScale);
-        if (locale != null && !locale.isBlank()) {
-            params.setLocale(locale);
-        }
-        if (transparentBg) {
-            params.setTransparentBackground();
-        }
-        params.setFlag(RenderParamsFlags.FLAG_KEY_DISABLE_BITMAP_CACHING, Boolean.TRUE);
-        if (isCompose) {
-            params.setFlag(RenderParamsFlags.FLAG_DO_NOT_RENDER_ON_CREATE, Boolean.TRUE);
-        }
-
-        RenderCapture capture = runOnRenderThread(() -> {
-            ClassLoader previousTccl = Thread.currentThread().getContextClassLoader();
-            RenderSession session = null;
-            try {
-                Thread.currentThread().setContextClassLoader(projectClassLoader);
-                session = bridge.createSession(params);
-                if (session == null) {
-                    throw new IllegalStateException("Bridge.createSession returned null");
-                }
-                Result createResult = session.getResult();
-                if (createResult != null && !createResult.isSuccess()) {
-                    System.err.println("[preview] createSession status=" + createResult.getStatus()
-                            + " msg=" + createResult.getErrorMessage());
-                    if (createResult.getException() != null) {
-                        createResult.getException().printStackTrace(System.err);
-                    }
-                }
-                Result result = isCompose ? ComposeSession.advanceAndRender(session, log) : session.render();
-                if (result == null || !result.isSuccess()) {
-                    String status = result != null ? String.valueOf(result.getStatus()) : "null";
-                    String msg = result != null ? result.getErrorMessage() : "null result";
-                    Throwable ex = result != null ? result.getException() : null;
-                    if (ex != null) {
-                        ex.printStackTrace(System.err);
-                    }
-                    throw new IllegalStateException("Render failed (status=" + status + "): " + msg, ex);
-                }
-                BufferedImage renderedImg = null;
-                try (RecyclableImage recyclable = session.getRecyclableImage()) {
-                    if (recyclable != null && recyclable.isValid()) {
-                        renderedImg = recyclable.getCopy();
-                    }
-                }
-                if (renderedImg == null) {
-                    renderedImg = session.getImage();
-                }
-                if (renderedImg == null) {
-                    throw new IllegalStateException("RenderSession returned no image (getRecyclableImage and getImage both null)");
-                }
-                List<ComposeSession.InspectViewInfo> viewInfos = isCompose
-                        ? ComposeSession.extractViewInfos(session)
-                        : ComposeSession.extractXmlViewInfos(session);
-                return new RenderCapture(renderedImg, viewInfos);
-            } finally {
-                if (session != null) {
-                    try {
-                        session.dispose();
-                    } catch (Throwable ignored) {
-                    }
-                }
-                Thread.currentThread().setContextClassLoader(previousTccl);
+        ProjectClassLoader renderClassLoader = isCompose
+                ? new ProjectClassLoader(classpath, BridgeHost.class.getClassLoader())
+                : projectClassLoader;
+        try {
+            PreviewLayoutlibCallback callback = new PreviewLayoutlibCallback(
+                    bridge, renderClassLoader, rClassRegistry, log, applicationId);
+            int sdk = apiLevel > 0 ? apiLevel : 35;
+            SessionParams params = new SessionParams(
+                    parser,
+                    renderingMode,
+                    this,
+                    hw,
+                    resolver,
+                    callback,
+                    24,
+                    sdk,
+                    log);
+            params.setAssetRepository(new AssetRepositoryImpl(assetDirs));
+            if (!showSystemUi) {
+                params.setForceNoDecor();
             }
-        });
+            params.setFontScale(fontScale);
+            if (locale != null && !locale.isBlank()) {
+                params.setLocale(locale);
+            }
+            if (transparentBg) {
+                params.setTransparentBackground();
+            }
+            params.setFlag(RenderParamsFlags.FLAG_KEY_DISABLE_BITMAP_CACHING, Boolean.TRUE);
+            if (isCompose) {
+                params.setFlag(RenderParamsFlags.FLAG_DO_NOT_RENDER_ON_CREATE, Boolean.TRUE);
+            }
 
-        BufferedImage image = capture.image;
-        Path absOut = outPng.toAbsolutePath();
-        if (absOut.getParent() != null) {
-            Files.createDirectories(absOut.getParent());
+            RenderCapture capture = runOnRenderThread(() -> {
+                ClassLoader previousTccl = Thread.currentThread().getContextClassLoader();
+                RenderSession session = null;
+                try {
+                    Thread.currentThread().setContextClassLoader(renderClassLoader);
+                    session = bridge.createSession(params);
+                    if (session == null) {
+                        throw new IllegalStateException("Bridge.createSession returned null");
+                    }
+                    Result createResult = session.getResult();
+                    if (createResult != null && !createResult.isSuccess()) {
+                        System.err.println("[preview] createSession status=" + createResult.getStatus()
+                                + " msg=" + createResult.getErrorMessage());
+                        if (createResult.getException() != null) {
+                            createResult.getException().printStackTrace(System.err);
+                        }
+                    }
+                    Result result = isCompose ? ComposeSession.advanceAndRender(session, log) : session.render();
+                    if (result == null || !result.isSuccess()) {
+                        String status = result != null ? String.valueOf(result.getStatus()) : "null";
+                        String msg = result != null ? result.getErrorMessage() : "null result";
+                        Throwable ex = result != null ? result.getException() : null;
+                        if (ex != null) {
+                            ex.printStackTrace(System.err);
+                        }
+                        throw new IllegalStateException("Render failed (status=" + status + "): " + msg, ex);
+                    }
+                    BufferedImage renderedImg = null;
+                    try (RecyclableImage recyclable = session.getRecyclableImage()) {
+                        if (recyclable != null && recyclable.isValid()) {
+                            renderedImg = recyclable.getCopy();
+                        }
+                    }
+                    if (renderedImg == null) {
+                        renderedImg = session.getImage();
+                    }
+                    if (renderedImg == null) {
+                        throw new IllegalStateException("RenderSession returned no image (getRecyclableImage and getImage both null)");
+                    }
+                    List<ComposeSession.InspectViewInfo> viewInfos = isCompose
+                            ? ComposeSession.extractViewInfos(session)
+                            : ComposeSession.extractXmlViewInfos(session);
+                    return new RenderCapture(renderedImg, viewInfos);
+                } finally {
+                    if (session != null) {
+                        try {
+                            session.dispose();
+                        } catch (Throwable ignored) {
+                        }
+                    }
+                    Thread.currentThread().setContextClassLoader(previousTccl);
+                }
+            });
+
+            BufferedImage image = capture.image;
+            Path absOut = outPng.toAbsolutePath();
+            if (absOut.getParent() != null) {
+                Files.createDirectories(absOut.getParent());
+            }
+            ImageIO.write(image, "PNG", absOut.toFile());
+            return new RenderOutcome(
+                    absOut,
+                    image.getWidth(),
+                    image.getHeight(),
+                    log.snapshot(),
+                    renderClassLoader.getFilteredStubEntries().size(),
+                    capture.viewInfos);
+        } finally {
+            if (isCompose) {
+                try {
+                    renderClassLoader.close();
+                } catch (IOException ignored) {
+                }
+            }
         }
-        ImageIO.write(image, "PNG", absOut.toFile());
-        return new RenderOutcome(
-                absOut,
-                image.getWidth(),
-                image.getHeight(),
-                log.snapshot(),
-                projectClassLoader.getFilteredStubEntries().size(),
-                capture.viewInfos);
     }
 
     /**

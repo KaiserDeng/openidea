@@ -255,7 +255,7 @@ export function AndroidPreviewPane({
   const pointerDownRef = useRef(false);
   const pointerDownPosRef = useRef<{ x: number; y: number; moved: boolean } | null>(null);
   const touchInFlightRef = useRef(false);
-  const pendingTouchQueueRef = useRef<Array<{ action: "down" | "up" | "cancel"; x: number; y: number }>>([]);
+  const pendingTouchQueueRef = useRef<Array<{ action: "down" | "move" | "up" | "cancel"; x: number; y: number }>>([]);
   const pendingMoveRef = useRef<{ x: number; y: number } | null>(null);
   const lastMoveSentRef = useRef(0);
   const sessionModeRef = useRef<SessionMode>("static");
@@ -1028,53 +1028,58 @@ export function AndroidPreviewPane({
   // Pointer input to the live session: `move` is throttled and coalesced while a touch request
   // is in flight (only the newest position is kept); down/up/cancel are serialized so `up` never
   // races ahead of an in-flight event and clears any stale pending `move`.
-  const sendTouch = useCallback((action: "down" | "move" | "up" | "cancel", x: number, y: number) => {
-    const send = (nextX: number, nextY: number, nextAction: typeof action) => {
-      lastMoveSentRef.current = Date.now();
-      touchInFlightRef.current = true;
-      void commands
-        .androidPreviewTouch(nextAction, nextX, nextY)
-        .then(() => {
-          if (sessionModeRef.current === "animation" && nextAction === "up") {
-            void call(commands.androidPreviewSessionInfo())
-              .then((info) => {
-                setSessionInfo(info);
-              })
-              .catch(() => {});
-          }
-        })
-        .catch(() => {})
-        .finally(() => {
-          touchInFlightRef.current = false;
-          const nextDiscrete = pendingTouchQueueRef.current.shift();
-          if (nextDiscrete) {
-            send(nextDiscrete.x, nextDiscrete.y, nextDiscrete.action);
-            return;
-          }
-          const pending = pendingMoveRef.current;
-          pendingMoveRef.current = null;
-          if (pending && pointerDownRef.current) {
-            send(pending.x, pending.y, "move");
-          }
-        });
-    };
+  const sendTouch = useCallback(
+    (action: "down" | "move" | "up" | "cancel", x: number, y: number, strictQueue = false) => {
+      const send = (nextX: number, nextY: number, nextAction: typeof action) => {
+        lastMoveSentRef.current = Date.now();
+        touchInFlightRef.current = true;
+        void commands
+          .androidPreviewTouch(nextAction, nextX, nextY)
+          .then(() => {
+            if (sessionModeRef.current === "animation" && nextAction === "up") {
+              void call(commands.androidPreviewSessionInfo())
+                .then((info) => {
+                  setSessionInfo(info);
+                })
+                .catch(() => {});
+            }
+          })
+          .catch(() => {})
+          .finally(() => {
+            touchInFlightRef.current = false;
+            const nextQueued = pendingTouchQueueRef.current.shift();
+            if (nextQueued) {
+              send(nextQueued.x, nextQueued.y, nextQueued.action);
+              return;
+            }
+            const pending = pendingMoveRef.current;
+            pendingMoveRef.current = null;
+            if (pending && pointerDownRef.current) {
+              send(pending.x, pending.y, "move");
+            }
+          });
+      };
 
-    if (action === "move") {
-      pendingMoveRef.current = { x, y };
-      if (touchInFlightRef.current) return;
-      if (Date.now() - lastMoveSentRef.current < TOUCH_MOVE_THROTTLE_MS) return;
-      pendingMoveRef.current = null;
-      send(x, y, "move");
-      return;
-    }
+      if (action === "move" && !strictQueue) {
+        pendingMoveRef.current = { x, y };
+        if (touchInFlightRef.current) return;
+        if (Date.now() - lastMoveSentRef.current < TOUCH_MOVE_THROTTLE_MS) return;
+        pendingMoveRef.current = null;
+        send(x, y, "move");
+        return;
+      }
 
-    pendingMoveRef.current = null;
-    if (touchInFlightRef.current) {
-      pendingTouchQueueRef.current.push({ action, x, y });
-      return;
-    }
-    send(x, y, action);
-  }, []);
+      if (!strictQueue) {
+        pendingMoveRef.current = null;
+      }
+      if (touchInFlightRef.current) {
+        pendingTouchQueueRef.current.push({ action, x, y });
+        return;
+      }
+      send(x, y, action);
+    },
+    [],
+  );
 
   const dispatchPointer = useCallback(
     (action: "down" | "move" | "up" | "cancel", e: PointerEvent<HTMLCanvasElement>) => {
@@ -1165,18 +1170,21 @@ export function AndroidPreviewPane({
       const startY = Math.max(2, Math.min(natH - 2, Math.round(((e.clientY - rect.top) / rect.height) * natH)));
       const scaleX = natW / rect.width;
       const scaleY = natH / rect.height;
-      const dx = Math.max(-240, Math.min(240, Math.round(e.deltaX * scaleX * 1.2)));
-      const dy = Math.max(-240, Math.min(240, Math.round(e.deltaY * scaleY * 1.2)));
+      const dx = Math.max(-320, Math.min(320, Math.round(e.deltaX * scaleX * 1.5)));
+      const dy = Math.max(-320, Math.min(320, Math.round(e.deltaY * scaleY * 1.5)));
       if (Math.abs(dx) < 2 && Math.abs(dy) < 2) return;
       e.preventDefault();
-      const midX = Math.max(0, Math.min(natW, startX - Math.round(dx * 0.5)));
-      const midY = Math.max(0, Math.min(natH, startY - Math.round(dy * 0.5)));
+      const step1X = Math.max(0, Math.min(natW, startX - Math.round(dx * 0.33)));
+      const step1Y = Math.max(0, Math.min(natH, startY - Math.round(dy * 0.33)));
+      const step2X = Math.max(0, Math.min(natW, startX - Math.round(dx * 0.67)));
+      const step2Y = Math.max(0, Math.min(natH, startY - Math.round(dy * 0.67)));
       const endX = Math.max(0, Math.min(natW, startX - dx));
       const endY = Math.max(0, Math.min(natH, startY - dy));
-      sendTouch("down", startX, startY);
-      sendTouch("move", midX, midY);
-      sendTouch("move", endX, endY);
-      sendTouch("up", endX, endY);
+      sendTouch("down", startX, startY, true);
+      sendTouch("move", step1X, step1Y, true);
+      sendTouch("move", step2X, step2Y, true);
+      sendTouch("move", endX, endY, true);
+      sendTouch("up", endX, endY, true);
     },
     // sendTouch is stable.
     // oxlint-disable-next-line react-hooks/exhaustive-deps
@@ -1854,11 +1862,7 @@ export function AndroidPreviewPane({
 
               {isLiveSession && sessionInfo && (sessionInfo.streamUrl || sessionInfo.frameUrl) ? (
                 <div className={styles.frameCard}>
-                  <div
-                    className={`${styles.deviceFrame} ${styles.interactiveFrame}`}
-                    tabIndex={0}
-                    onKeyDown={handleCanvasKeyDown}
-                  >
+                  <div className={`${styles.deviceFrame} ${styles.interactiveFrame}`}>
                     <input
                       ref={imeInputRef}
                       type="text"
@@ -1881,6 +1885,7 @@ export function AndroidPreviewPane({
                       aria-label={sessionMode === "animation" ? tx("Animation preview") : tx("Interactive preview")}
                       onWheel={handleLiveWheel}
                       onPointerDown={(e) => {
+                        e.preventDefault();
                         pointerDownRef.current = true;
                         imeInputRef.current?.focus({ preventScroll: true });
                         e.currentTarget.setPointerCapture?.(e.pointerId);
@@ -2048,9 +2053,15 @@ export function AndroidPreviewPane({
                     </div>
                   )}
                 </div>
-              ) : !busy && !renderError ? (
+              ) : busy && !renderError ? (
                 <div className={styles.stateWrap}>
-                  <Spinner label={tx("Rendering…")} />
+                  <Spinner label={listing ? tx("Compiling & scanning previews…") : tx("Rendering…")} />
+                </div>
+              ) : !renderError ? (
+                <div className={styles.stateWrap}>
+                  <Button variant="secondary" onClick={() => triggerRefresh(true)}>
+                    <T>Refresh Preview</T>
+                  </Button>
                 </div>
               ) : null}
             </div>

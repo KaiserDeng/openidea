@@ -36,8 +36,12 @@ pub const COMPOSE_RENDER_TIMEOUT: Duration = Duration::from_secs(60);
 /// Number of completed renders after which the worker recycles cleanly.
 pub const MAX_RENDERS_BEFORE_RECYCLE: u32 = 50;
 
-/// Resident memory ceiling (1.5 GiB) after which the worker recycles cleanly.
-pub const MAX_RSS_MB_BEFORE_RECYCLE: u64 = 1536;
+/// Resident memory ceiling (768 MiB) after which the worker recycles cleanly.
+pub const MAX_RSS_MB_BEFORE_RECYCLE: u64 = 768;
+
+/// Idle duration after which a parked resident worker (with no active interactive session)
+/// shuts down cleanly so idle RAM drops back to 0 MiB.
+pub const IDLE_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// Sliding window for automatic restart rate limiting (5 minutes).
 pub const RESTART_WINDOW: Duration = Duration::from_secs(5 * 60);
@@ -271,13 +275,16 @@ struct WorkerState {
     running: Option<RunningChild>,
     restarts: RestartLimiter,
     next_id: u64,
+    interactive_active: bool,
+    idle_deadline: Option<Instant>,
+    reaper_running: bool,
 }
 
 /// Resident JVM worker scoped to one open project.
 pub struct PreviewWorker {
     render_lock: Mutex<()>,
-    state: Mutex<WorkerState>,
-    active_pid: AtomicU32,
+    state: Arc<Mutex<WorkerState>>,
+    active_pid: Arc<AtomicU32>,
     timeout: Duration,
     temp_seq: AtomicU64,
     event_handler: Arc<Mutex<Option<AnimationEventHandler>>>,
@@ -363,12 +370,15 @@ impl PreviewWorker {
     pub fn with_timeout(timeout: Duration) -> Self {
         Self {
             render_lock: Mutex::new(()),
-            state: Mutex::new(WorkerState {
+            state: Arc::new(Mutex::new(WorkerState {
                 running: None,
                 restarts: RestartLimiter::new(RESTART_WINDOW, MAX_RESTARTS_IN_WINDOW),
                 next_id: 1,
-            }),
-            active_pid: AtomicU32::new(0),
+                interactive_active: false,
+                idle_deadline: None,
+                reaper_running: false,
+            })),
+            active_pid: Arc::new(AtomicU32::new(0)),
             timeout,
             temp_seq: AtomicU64::new(1),
             event_handler: Arc::new(Mutex::new(None)),
@@ -390,10 +400,12 @@ impl PreviewWorker {
         if pid != 0 {
             kill_tree_of(pid);
         }
-        if let Some(mut state) = self.state.try_lock()
-            && let Some(running) = state.running.take()
-        {
-            running.kill_and_reap();
+        if let Some(mut state) = self.state.try_lock() {
+            state.interactive_active = false;
+            state.idle_deadline = None;
+            if let Some(running) = state.running.take() {
+                running.kill_and_reap();
+            }
         }
     }
 
@@ -477,11 +489,11 @@ impl PreviewWorker {
 
         match self.round_trip(&mut running, id, &req, self.timeout, cancel) {
             Ok(RoundTrip::Ok(resp)) => {
-                self.state.lock().running = Some(running);
+                self.park_idle(running);
                 Ok(resp.previews)
             }
             Ok(RoundTrip::WorkerError(msg)) => {
-                self.state.lock().running = Some(running);
+                self.park_idle(running);
                 Err(IdeError::internal(msg))
             }
             Err(err) => {
@@ -571,11 +583,14 @@ impl PreviewWorker {
 
         match self.round_trip(&mut running, id, &req, effective_timeout, cancel) {
             Ok(RoundTrip::Ok(resp)) => {
-                self.state.lock().running = Some(running);
+                let mut state = self.state.lock();
+                state.interactive_active = true;
+                state.idle_deadline = None;
+                state.running = Some(running);
                 Ok(resp.into_session_info())
             }
             Ok(RoundTrip::WorkerError(msg)) => {
-                self.state.lock().running = Some(running);
+                self.park_idle(running);
                 Err(IdeError::internal(msg))
             }
             Err(err) => {
@@ -686,7 +701,7 @@ impl PreviewWorker {
         let cancel = CancellationToken::new();
         match self.round_trip(&mut running, id, &req, Duration::from_secs(5), &cancel) {
             Ok(RoundTrip::Ok(_)) | Ok(RoundTrip::WorkerError(_)) => {
-                self.state.lock().running = Some(running);
+                self.park_idle(running);
                 Ok(())
             }
             Err(err) => {
@@ -883,6 +898,69 @@ impl PreviewWorker {
         }
     }
 
+    fn park_idle(&self, running: RunningChild) {
+        let should_spawn = {
+            let mut state = self.state.lock();
+            state.interactive_active = false;
+            state.idle_deadline = Some(Instant::now() + IDLE_SHUTDOWN_TIMEOUT);
+            state.running = Some(running);
+            if state.reaper_running {
+                false
+            } else {
+                state.reaper_running = true;
+                true
+            }
+        };
+        if !should_spawn {
+            return;
+        }
+        let state_arc = self.state.clone();
+        let active_pid = self.active_pid.clone();
+        let _ = std::thread::Builder::new().name("android-preview-idle-reaper".into()).spawn(move || {
+            loop {
+                let wait = {
+                    let mut state = state_arc.lock();
+                    if state.interactive_active || state.running.is_none() {
+                        state.reaper_running = false;
+                        return;
+                    }
+                    let Some(deadline) = state.idle_deadline else {
+                        state.reaper_running = false;
+                        return;
+                    };
+                    let now = Instant::now();
+                    if now >= deadline {
+                        let mut child = state.running.take();
+                        state.idle_deadline = None;
+                        state.reaper_running = false;
+                        let shutdown_id = state.next_id;
+                        state.next_id = state.next_id.saturating_add(1);
+                        drop(state);
+                        if let Some(ref mut running) = child {
+                            tracing::info!("shutting down idle Android preview worker");
+                            let req = serde_json::json!({ "id": shutdown_id, "op": "shutdown" });
+                            let _ = write_ndjson(&mut running.stdin, &req);
+                            let grace = Instant::now() + SHUTDOWN_GRACE;
+                            while Instant::now() < grace {
+                                if matches!(running.child.try_wait(), Ok(Some(_))) {
+                                    break;
+                                }
+                                std::thread::sleep(Duration::from_millis(20));
+                            }
+                            active_pid.store(0, Ordering::Release);
+                        }
+                        if let Some(running) = child {
+                            running.kill_and_reap();
+                        }
+                        return;
+                    }
+                    deadline.saturating_duration_since(now).min(Duration::from_secs(5))
+                };
+                std::thread::sleep(wait);
+            }
+        });
+    }
+
     fn park_or_recycle(&self, mut running: RunningChild, effective_rss_mb: u64) {
         if should_recycle(running.render_count, effective_rss_mb) {
             tracing::info!(
@@ -905,7 +983,7 @@ impl PreviewWorker {
             return;
         }
 
-        self.state.lock().running = Some(running);
+        self.park_idle(running);
     }
 
     fn round_trip(
@@ -1238,11 +1316,11 @@ mod tests {
     }
 
     #[test]
-    fn recycle_policy_triggers_at_50_renders_or_over_1536_mb_rss() {
+    fn recycle_policy_triggers_at_50_renders_or_over_768_mb_rss() {
         assert!(!should_recycle(0, 200));
-        assert!(!should_recycle(49, 1536));
+        assert!(!should_recycle(49, MAX_RSS_MB_BEFORE_RECYCLE));
         assert!(should_recycle(50, 200));
-        assert!(should_recycle(1, 1537));
+        assert!(should_recycle(1, MAX_RSS_MB_BEFORE_RECYCLE + 1));
     }
 
     #[test]

@@ -789,7 +789,8 @@ pub async fn android_preview_render(
                 let cp_fp = PreviewCache::fingerprint_classpath(&ctx.class_dirs, &ctx.classpath);
                 let cache = PreviewCache::for_project(&data_dir, &project.root);
                 cache.ensure_dir()?;
-                let out_png = cache.path_for("latest");
+                let seq = FORCED_RENDER_SEQ.fetch_add(1, Ordering::Relaxed);
+                let out_png = cache.path_for(&format!("frame-{seq}"));
                 let spec = WorkerLaunchSpec {
                     java: jdk.java,
                     helper_jar,
@@ -804,8 +805,11 @@ pub async fn android_preview_render(
 
                 let rendered =
                     project.android_preview.render_xml(&spec, &req.file_path, &out_png, &config, req.force, &cancel)?;
+                if seq > 2 {
+                    let _ = std::fs::remove_file(cache.path_for(&format!("frame-{}", seq - 2)));
+                }
                 let view_infos = resolve_view_info_paths(&project.root, &req.file_path, rendered.view_infos);
-                let version = format!("render-{}", FORCED_RENDER_SEQ.fetch_add(1, Ordering::Relaxed));
+                let version = format!("render-{seq}");
 
                 Ok(AndroidPreviewRenderResult {
                     png_path: rendered.png_path.into(),
@@ -902,7 +906,8 @@ pub async fn android_preview_render(
                 let cp_fp = PreviewCache::fingerprint_classpath(&ctx.class_dirs, &ctx.classpath);
                 let cache = PreviewCache::for_project(&data_dir, &project.root);
                 cache.ensure_dir()?;
-                let out_png = cache.path_for("latest");
+                let seq = FORCED_RENDER_SEQ.fetch_add(1, Ordering::Relaxed);
+                let out_png = cache.path_for(&format!("frame-{seq}"));
                 let spec = WorkerLaunchSpec {
                     java: jdk.java,
                     helper_jar,
@@ -928,8 +933,11 @@ pub async fn android_preview_render(
                     req.force || req.compile,
                     &cancel,
                 )?;
+                if seq > 2 {
+                    let _ = std::fs::remove_file(cache.path_for(&format!("frame-{}", seq - 2)));
+                }
                 let view_infos = resolve_view_info_paths(&project.root, &req.file_path, rendered.view_infos);
-                let version = format!("render-{}", FORCED_RENDER_SEQ.fetch_add(1, Ordering::Relaxed));
+                let version = format!("render-{seq}");
 
                 Ok(AndroidPreviewRenderResult {
                     png_path: rendered.png_path.into(),
