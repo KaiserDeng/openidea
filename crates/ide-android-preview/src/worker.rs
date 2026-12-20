@@ -142,6 +142,8 @@ pub struct TrackedAnimation {
 pub struct InteractiveSessionInfo {
     pub frame_url: Option<String>,
     pub stream_url: Option<String>,
+    /// Per-session bearer token for the frame endpoints, sent as `X-Preview-Token`.
+    pub frame_token: Option<String>,
     pub has_clock: bool,
     pub max_duration_ms: u64,
     pub frames_rendered: u64,
@@ -324,6 +326,8 @@ struct RawWorkerResponse {
     frame_url: Option<String>,
     #[serde(default, rename = "streamUrl")]
     stream_url: Option<String>,
+    #[serde(default, rename = "frameToken")]
+    frame_token: Option<String>,
     #[serde(default, rename = "hasClock")]
     has_clock: bool,
     #[serde(default, rename = "maxDurationMs")]
@@ -345,6 +349,7 @@ impl RawWorkerResponse {
         InteractiveSessionInfo {
             frame_url: self.frame_url,
             stream_url: self.stream_url,
+            frame_token: self.frame_token,
             has_clock: self.has_clock,
             max_duration_ms: self.max_duration_ms,
             frames_rendered: self.frames_rendered,
@@ -1274,11 +1279,12 @@ mod tests {
 
     #[test]
     fn deserializes_interactive_session_response() {
-        let json = r#"{"id":7,"ok":true,"frameUrl":"http://localhost:54321/frame?token=abc","streamUrl":"http://localhost:54321/stream?token=abc","hasClock":true,"maxDurationMs":250,"framesRendered":12,"idleEntered":false,"animations":[{"id":"anim_1","label":"buttonColor","type":"ANIMATE_X_AS_STATE","states":["A","B"]}],"frameSeq":4,"rssMb":645}"#;
+        let json = r#"{"id":7,"ok":true,"frameUrl":"http://127.0.0.1:54321/frame","streamUrl":"http://127.0.0.1:54321/stream","frameToken":"abc","hasClock":true,"maxDurationMs":250,"framesRendered":12,"idleEntered":false,"animations":[{"id":"anim_1","label":"buttonColor","type":"ANIMATE_X_AS_STATE","states":["A","B"]}],"frameSeq":4,"rssMb":645}"#;
         let raw: RawWorkerResponse = serde_json::from_str(json).unwrap();
         let info = raw.into_session_info();
-        assert_eq!(info.frame_url.as_deref(), Some("http://localhost:54321/frame?token=abc"));
-        assert_eq!(info.stream_url.as_deref(), Some("http://localhost:54321/stream?token=abc"));
+        assert_eq!(info.frame_url.as_deref(), Some("http://127.0.0.1:54321/frame"));
+        assert_eq!(info.stream_url.as_deref(), Some("http://127.0.0.1:54321/stream"));
+        assert_eq!(info.frame_token.as_deref(), Some("abc"));
         assert!(info.has_clock);
         assert_eq!(info.max_duration_ms, 250);
         assert_eq!(info.frames_rendered, 12);

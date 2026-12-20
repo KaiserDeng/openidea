@@ -543,6 +543,9 @@ public final class Main {
         if (loop.getStreamUrl() != null) {
             resp.addProperty("streamUrl", loop.getStreamUrl());
         }
+        if (loop.getFrameToken() != null) {
+            resp.addProperty("frameToken", loop.getFrameToken());
+        }
         AnimationSupport anim = loop.getAnimationSupport();
         resp.addProperty("hasClock", anim.hasClock());
         resp.addProperty("maxDurationMs", anim.getMaxDurationMs());

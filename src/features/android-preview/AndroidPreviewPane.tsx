@@ -792,6 +792,7 @@ export function AndroidPreviewPane({
   useEffect(() => {
     if (!isLiveSession || !sessionInfo?.streamUrl) return;
     const streamUrl = sessionInfo.streamUrl;
+    const frameToken = sessionInfo.frameToken ?? null;
     const canvas = previewCanvasRef.current;
     if (!canvas) return;
     let stopped = false;
@@ -834,6 +835,7 @@ export function AndroidPreviewPane({
       controller = new AbortController();
       const res = await fetch(withQuery(streamUrl, "format=raw"), {
         cache: "no-store",
+        headers: frameToken ? { "X-Preview-Token": frameToken } : undefined,
         signal: controller.signal,
       });
       if (!res.ok || !res.body) throw new Error(`frame stream HTTP ${res.status}`);
@@ -929,7 +931,7 @@ export function AndroidPreviewPane({
         retryTimer = null;
       }
     };
-  }, [isLiveSession, sessionInfo?.streamUrl]);
+  }, [isLiveSession, sessionInfo?.streamUrl, sessionInfo?.frameToken]);
 
   // Receive asynchronous animation subscription / unsubscription events from the worker.
   useEffect(() => {

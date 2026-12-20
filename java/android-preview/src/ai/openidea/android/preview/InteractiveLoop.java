@@ -140,6 +140,11 @@ public final class InteractiveLoop implements AutoCloseable {
         return frameServer != null ? frameServer.getStreamUrl() : null;
     }
 
+    /** Per-session bearer token for the frame endpoints; sent as {@code X-Preview-Token}. */
+    public String getFrameToken() {
+        return frameServer != null ? frameServer.getToken() : null;
+    }
+
     public AnimationSupport getAnimationSupport() {
         return animationSupport;
     }

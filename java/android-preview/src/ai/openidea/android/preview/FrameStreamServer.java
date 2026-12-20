@@ -25,6 +25,11 @@ import javax.imageio.ImageIO;
  * 1024x2216 frame with ImageIO costs ~100-250ms and capped the old pipeline at a few frames
  * per second; copying the raw pixels costs a few milliseconds. PNG endpoints remain available
  * for compatibility and for the single-frame {@code /frame} endpoint.
+ *
+ * <p>Access control: every request must carry the per-session token in {@code X-Preview-Token}
+ * (or {@code Authorization: Bearer}); the token is never part of the URL, so a stream URL that
+ * ends up in a log or diagnostic cannot be replayed. Browser requests are only answered for the
+ * app's own origins, and only those origins are echoed back in {@code Access-Control-Allow-Origin}.
  */
 public final class FrameStreamServer implements AutoCloseable {
     public static final class FrameSnapshot {
@@ -61,6 +66,13 @@ public final class FrameStreamServer implements AutoCloseable {
     }
 
     private static final String BOUNDARY = "openideaframe";
+    /** Origins of the OpenIDEA app itself; everything else is treated as a foreign page. */
+    private static final java.util.Set<String> ALLOWED_ORIGINS = java.util.Set.of(
+            "tauri://localhost",
+            "http://tauri.localhost",
+            "https://tauri.localhost",
+            "http://localhost:1420",
+            "http://127.0.0.1:1420");
     private final HttpServer server;
     private final java.util.concurrent.ExecutorService executor;
     private final String loopbackHost;
@@ -104,8 +116,7 @@ public final class FrameStreamServer implements AutoCloseable {
 
     public String buildEndpointUrl(String path) {
         StringBuilder sb = new StringBuilder();
-        sb.append("http").append("://").append(loopbackHost).append(':').append(port)
-                .append(path).append("?token=").append(token);
+        sb.append("http").append("://").append(loopbackHost).append(':').append(port).append(path);
         return sb.toString();
     }
 
@@ -192,14 +203,36 @@ public final class FrameStreamServer implements AutoCloseable {
         return null;
     }
 
+    private static String header(HttpExchange ex, String name) {
+        String value = ex.getRequestHeaders().getFirst(name);
+        return value != null ? value.trim() : null;
+    }
+
     private boolean isAuthorized(HttpExchange ex) {
-        return token.equals(queryParam(ex.getRequestURI().getRawQuery(), "token"));
+        String presented = header(ex, "X-Preview-Token");
+        if (presented == null) {
+            String authorization = header(ex, "Authorization");
+            if (authorization != null && authorization.regionMatches(true, 0, "Bearer ", 0, 7)) {
+                presented = authorization.substring(7).trim();
+            }
+        }
+        return presented != null && token.equals(presented);
+    }
+
+    /** Echoes only the app's own origins; other pages get no CORS grant at all. */
+    private static void applyCors(HttpExchange ex) {
+        String origin = header(ex, "Origin");
+        if (origin != null && ALLOWED_ORIGINS.contains(origin)) {
+            ex.getResponseHeaders().set("Access-Control-Allow-Origin", origin);
+            ex.getResponseHeaders().set("Vary", "Origin");
+            ex.getResponseHeaders().set("Access-Control-Allow-Headers", "X-Preview-Token, Authorization");
+        }
+        ex.getResponseHeaders().set("Cache-Control", "no-store");
     }
 
     private void handleSingleFrame(HttpExchange ex) throws IOException {
         try {
-            ex.getResponseHeaders().set("Access-Control-Allow-Origin", "*");
-            ex.getResponseHeaders().set("Cache-Control", "no-store");
+            applyCors(ex);
             if (!isAuthorized(ex)) {
                 ex.sendResponseHeaders(403, -1);
                 return;
@@ -211,8 +244,7 @@ public final class FrameStreamServer implements AutoCloseable {
                 return;
             }
             if ("raw".equalsIgnoreCase(queryParam(query, "format"))) {
-                String after = queryParam(query, "after");
-                ex.getResponseHeaders().set("X-Frame-Seq", Long.toString(snap.seq));
+                String after = queryParam(query, "after");                ex.getResponseHeaders().set("X-Frame-Seq", Long.toString(snap.seq));
                 if (after != null && after.equals(Long.toString(snap.seq))) {
                     ex.sendResponseHeaders(204, -1);
                     return;
@@ -242,8 +274,7 @@ public final class FrameStreamServer implements AutoCloseable {
 
     private void handleStream(HttpExchange ex) throws IOException {
         try {
-            ex.getResponseHeaders().set("Access-Control-Allow-Origin", "*");
-            ex.getResponseHeaders().set("Cache-Control", "no-store");
+            applyCors(ex);
             if (!isAuthorized(ex)) {
                 ex.sendResponseHeaders(403, -1);
                 return;

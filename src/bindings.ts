@@ -14355,6 +14355,8 @@ export type IntellijThemeSource = {
 export type InteractiveSessionInfo = {
 	frameUrl: string | null,
 	streamUrl: string | null,
+	/**  Per-session bearer token for the frame endpoints, sent as `X-Preview-Token`. */
+	frameToken: string | null,
 	hasClock: boolean,
 	maxDurationMs: number,
 	framesRendered: number,
