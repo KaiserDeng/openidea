@@ -321,6 +321,8 @@ async fn a_folder_served_in_the_background_answers_initialize_list_and_call() {
     assert!(instructions.contains(inventory.to_str().unwrap()), "{instructions}");
     // Clients that load tool descriptions lazily still learn to establish the workspace first (#5751).
     assert!(instructions.contains("first project-related operation in a session, call `get_workspace_roots`"));
+    assert!(instructions.contains("find_references") && instructions.contains("rename_refactoring"));
+    assert!(instructions.contains("check_files"), "{instructions}");
     assert!(!instructions.contains("no project of its own"), "{instructions}");
     let list = rpc_for(&s, &inside, "tools/list", json!({})).await;
     assert_eq!(list["result"]["tools"][0]["description"], format!("Names {}", inventory.display()), "{list}");

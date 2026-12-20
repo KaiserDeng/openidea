@@ -8146,5 +8146,12 @@
   "Select an icon for {name}": "Select an icon for {name}",
   "uses {name} in trusted projects, else bundled": "uses {name} in trusted projects, else bundled",
   "uses node_modules/typescript in trusted projects, else bundled": "uses node_modules/typescript in trusted projects, else bundled",
-  "The file was changed or deleted on disk after you edited it. Save it, or load the changes from disk, then try again.": "The file was changed or deleted on disk after you edited it. Save it, or load the changes from disk, then try again."
+  "The file was changed or deleted on disk after you edited it. Save it, or load the changes from disk, then try again.": "The file was changed or deleted on disk after you edited it. Save it, or load the changes from disk, then try again.",
+  "Tool Exposure": "Tool Exposure",
+  "Tool profile": "Tool profile",
+  "All tools": "All tools",
+  "IDE-exclusive tools only": "IDE-exclusive tools only",
+  "IDE-exclusive hides file, text-search, shell, and Git tools that duplicate an agent's built-in CLI tools while keeping LSP navigation, diagnostics, refactoring, editors, and debugging.": "IDE-exclusive hides file, text-search, shell, and Git tools that duplicate an agent's built-in CLI tools while keeping LSP navigation, diagnostics, refactoring, editors, and debugging.",
+  "Hide tools for unused project features": "Hide tools for unused project features",
+  "Omits Database, Dev Containers, HTTP Client, and Plugin view tools from tools/list when the project has no matching configuration or files.": "Omits Database, Dev Containers, HTTP Client, and Plugin view tools from tools/list when the project has no matching configuration or files."
 }
