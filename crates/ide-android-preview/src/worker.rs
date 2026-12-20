@@ -358,7 +358,7 @@ impl RawWorkerResponse {
 
 #[derive(Debug)]
 enum RoundTrip {
-    Ok(RawWorkerResponse),
+    Ok(Box<RawWorkerResponse>),
     WorkerError(String),
 }
 
@@ -734,7 +734,7 @@ impl PreviewWorker {
         match self.round_trip(&mut running, id, req, timeout, cancel) {
             Ok(RoundTrip::Ok(resp)) => {
                 self.state.lock().running = Some(running);
-                Ok(resp)
+                Ok(*resp)
             }
             Ok(RoundTrip::WorkerError(msg)) => {
                 self.state.lock().running = Some(running);
@@ -813,7 +813,7 @@ impl PreviewWorker {
         cancel: &CancellationToken,
     ) -> IdeResult<WorkerRenderResult> {
         let resp = match self.round_trip(&mut running, id, req, timeout, cancel) {
-            Ok(RoundTrip::Ok(resp)) => resp,
+            Ok(RoundTrip::Ok(resp)) => *resp,
             Ok(RoundTrip::WorkerError(msg)) => {
                 let _ = std::fs::remove_file(tmp_png);
                 self.state.lock().running = Some(running);
@@ -1038,7 +1038,7 @@ impl PreviewWorker {
                         let msg = resp.error.unwrap_or_else(|| "unknown Android preview render error".into());
                         return Ok(RoundTrip::WorkerError(msg));
                     }
-                    return Ok(RoundTrip::Ok(resp));
+                    return Ok(RoundTrip::Ok(Box::new(resp)));
                 }
                 Ok(Err(io_err)) => {
                     let tail = running.stderr_summary();
