@@ -252,6 +252,12 @@ pub fn should_recycle(render_count: u32, rss_mb: u64) -> bool {
 struct RunningChild {
     pid: u32,
     child: Child,
+    /// Kill-on-close job over the worker's process tree, so the JVM (and the loopback frame
+    /// server inside it) cannot outlive a host that is killed instead of exiting normally.
+    /// Held only for its `Drop`; reads go through `kill_and_reap`.
+    #[cfg(windows)]
+    #[allow(dead_code)]
+    job: Option<ide_core::process::Job>,
     stdin: ChildStdin,
     stdout_rx: Receiver<std::io::Result<String>>,
     stderr_tail: Arc<Mutex<VecDeque<String>>>,
@@ -1116,6 +1122,10 @@ fn spawn_worker_child(
         IdeError::unavailable(format!("Failed to launch Android preview JVM ({}): {e}", spec.java.display()))
     })?;
     let pid = child.id();
+    // On Windows the JVM joins a kill-on-close job: if the host is killed rather than exiting,
+    // the job handle closes with it and the worker (plus its frame-server threads) ends too.
+    #[cfg(windows)]
+    let job = ide_core::process::Job::for_child(&child);
     let stdin = child.stdin.take().ok_or_else(|| IdeError::internal("missing worker stdin pipe"))?;
     let stdout = child.stdout.take().ok_or_else(|| IdeError::internal("missing worker stdout pipe"))?;
     let stderr = child.stderr.take().ok_or_else(|| IdeError::internal("missing worker stderr pipe"))?;
@@ -1172,6 +1182,8 @@ fn spawn_worker_child(
     Ok(RunningChild {
         pid,
         child,
+        #[cfg(windows)]
+        job,
         stdin,
         stdout_rx: rx,
         stderr_tail,
@@ -1359,9 +1371,13 @@ mod tests {
             let _ = r.read_line(&mut s);
             drop(tx);
         });
+        #[cfg(windows)]
+        let job = ide_core::process::Job::for_child(&child);
         RunningChild {
             pid,
             child,
+            #[cfg(windows)]
+            job,
             stdin,
             stdout_rx: rx,
             stderr_tail: Arc::new(Mutex::new(VecDeque::new())),
