@@ -4731,3 +4731,76 @@ async fn open_file_in_editor_description_guides_the_agent() {
     assert_eq!(tool.input_schema["required"], json!(["filePath"]));
     assert!(!tool.read_only);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn search_file_narrows_by_query_prefix_and_respects_exclusions_and_attachments() {
+    let h = Harness::new();
+    h.trust().await;
+    std::fs::create_dir_all(h.root.join("crates/app/src")).unwrap();
+    std::fs::write(h.root.join("crates/app/src/main.rs"), "fn main() {}\n").unwrap();
+    std::fs::create_dir_all(h.root.join("ignored/deep")).unwrap();
+    std::fs::write(h.root.join("ignored/deep/hidden.txt"), "secret\n").unwrap();
+
+    // Query with literal directory prefix narrows search cleanly and returns deterministic order.
+    let by_prefix = h.json("search_file", json!({ "q": "crates/app/**/*.rs" })).await;
+    assert_eq!(by_prefix["items"], json!([{ "filePath": "crates/app/src/main.rs" }]));
+
+    // Disjoint query prefix and paths return empty immediately.
+    let disjoint = h.json("search_file", json!({ "q": "crates/app/**/*.rs", "paths": ["src/**"] })).await;
+    assert!(disjoint.get("items").is_none(), "{disjoint}");
+
+    // Non-existent prefix returns empty immediately.
+    let missing = h.json("search_file", json!({ "q": "does_not_exist/**/*.rs" })).await;
+    assert!(missing.get("items").is_none(), "{missing}");
+
+    // Starting walk inside a gitignored directory is skipped unless includeExcluded is true.
+    let ignored_default = h.json("search_file", json!({ "q": "*.txt", "paths": ["ignored/"] })).await;
+    assert!(ignored_default.get("items").is_none(), "{ignored_default}");
+    let ignored_included =
+        h.json("search_file", json!({ "q": "*.txt", "paths": ["ignored/"], "includeExcluded": true })).await;
+    assert_eq!(
+        ignored_included["items"],
+        json!([{ "filePath": "ignored/a.txt" }, { "filePath": "ignored/deep/hidden.txt" }])
+    );
+
+    // Attached external project absolute glob in `q` is accepted when trusted.
+    let attached = dunce::canonicalize(h.tmp.path()).unwrap().join("attached_member");
+    std::fs::create_dir_all(attached.join("pkg")).unwrap();
+    std::fs::write(attached.join("pkg/mod.rs"), "pub fn ok() {}\n").unwrap();
+    h.host.trust.decide(&attached, true, false).unwrap();
+    ide_host::ops::project::attach_workspace(&h.host, "main", &attached).unwrap();
+    let attached_q = format!("{}/pkg/*.rs", attached.to_string_lossy().replace('\\', "/"));
+    let from_attached = h.json("search_file", json!({ "q": attached_q })).await;
+    let expected = format!("{}/pkg/mod.rs", attached.to_string_lossy().replace('\\', "/"));
+    assert_eq!(from_attached["items"], json!([{ "filePath": expected }]));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn session_gating_and_tool_descriptions_reflect_p0_fixes() {
+    let h = Harness::new();
+    h.trust().await;
+    let registry = Registry::new(h.host.clone());
+
+    // External (non-automation) clients do not see `schedule_next_run` in tools/list,
+    // while `list_automations` / `save_automation` remain available.
+    let external_tools = registry.tools_for_session(&h.root, None).unwrap();
+    assert!(!external_tools.iter().any(|t| t.name == "schedule_next_run"));
+    assert!(external_tools.iter().any(|t| t.name == "list_automations"));
+    assert!(external_tools.iter().any(|t| t.name == "save_automation"));
+    assert!(!registry.tools_without_project().iter().any(|t| t.name == "schedule_next_run"));
+
+    // Single-root workspace reports no attached projects; attaching a trusted project flips it.
+    assert!(!registry.has_attached_projects(&h.root));
+    let attached = dunce::canonicalize(h.tmp.path()).unwrap().join("attached_ws");
+    std::fs::create_dir_all(&attached).unwrap();
+    h.host.trust.decide(&attached, true, false).unwrap();
+    ide_host::ops::project::attach_workspace(&h.host, "main", &attached).unwrap();
+    assert!(registry.has_attached_projects(&h.root));
+
+    // Tool descriptions guide agents properly without mandatory rituals.
+    let ws = external_tools.iter().find(|t| t.name == "get_workspace_roots").unwrap();
+    assert!(!ws.description.contains("Call this before the first project-related operation"), "{}", ws.description);
+    let build = external_tools.iter().find(|t| t.name == "build_project").unwrap();
+    assert!(!build.description.contains("You have to use this tool after performing edits"), "{}", build.description);
+    assert!(build.description.contains("check_files"), "{}", build.description);
+}
